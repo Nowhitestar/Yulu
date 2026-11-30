@@ -15,6 +15,11 @@ let panelMinHeight: CGFloat = 320
 let panelCornerRadius: CGFloat = 14
 let collapsedWindowSize: CGFloat = 92
 let screenMargin: CGFloat = 16
+/// Resizing keeps the panel at least this large, and at most this share of the screen's width.
+let panelResizeMinSize = NSSize(width: 320, height: 360)
+let panelMaxWidthShare: CGFloat = 0.6
+let panelResizeEdge: CGFloat = 6
+let panelFrameDefaultsKey = "LiveNotesPanelFrame"
 
 let HOME_DIR = FileManager.default.homeDirectoryForCurrentUser.path
 
@@ -206,6 +211,106 @@ func clampedOrigin(_ origin: NSPoint, size: NSSize, in visible: NSRect) -> NSPoi
         x: min(max(origin.x, area.minX), max(area.minX, area.maxX - size.width)),
         y: min(max(origin.y, area.minY), max(area.minY, area.maxY - size.height))
     )
+}
+
+/// The smallest and largest the panel may be on a screen.
+func panelSizeLimits(in visible: NSRect) -> (min: NSSize, max: NSSize) {
+    let maxSize = NSSize(
+        width: max(panelResizeMinSize.width, (visible.width * panelMaxWidthShare).rounded(.down)),
+        height: max(panelResizeMinSize.height, visible.height - screenMargin * 2)
+    )
+    let minSize = NSSize(
+        width: min(panelResizeMinSize.width, maxSize.width),
+        height: min(panelResizeMinSize.height, maxSize.height)
+    )
+    return (minSize, maxSize)
+}
+
+/// Which sides of the panel a resize drag moves.
+struct PanelEdges: OptionSet {
+    let rawValue: Int
+    static let left = PanelEdges(rawValue: 1 << 0)
+    static let right = PanelEdges(rawValue: 1 << 1)
+    static let top = PanelEdges(rawValue: 1 << 2)
+    static let bottom = PanelEdges(rawValue: 1 << 3)
+}
+
+/// The panel after dragging `edges` by (dx, dy) from `start`: only the dragged
+/// sides move, the size stays within its limits, and it stays on screen.
+func resizedPanelFrame(_ start: NSRect, edges: PanelEdges, dx: CGFloat, dy: CGFloat, visible: NSRect) -> NSRect {
+    let limits = panelSizeLimits(in: visible)
+    let area = visible.insetBy(dx: screenMargin, dy: screenMargin)
+    var minX = start.minX, maxX = start.maxX, minY = start.minY, maxY = start.maxY
+    if edges.contains(.left) { minX = max(area.minX, start.minX + dx) }
+    if edges.contains(.right) { maxX = min(area.maxX, start.maxX + dx) }
+    if edges.contains(.bottom) { minY = max(area.minY, start.minY + dy) }
+    if edges.contains(.top) { maxY = min(area.maxY, start.maxY + dy) }
+    let width = min(max(maxX - minX, limits.min.width), limits.max.width)
+    let height = min(max(maxY - minY, limits.min.height), limits.max.height)
+    if edges.contains(.left) { minX = maxX - width } else { maxX = minX + width }
+    if edges.contains(.bottom) { minY = maxY - height } else { maxY = minY + height }
+    return NSRect(x: minX, y: minY, width: width, height: height)
+}
+
+/// A saved panel frame, fitted to the screen it was on; nil when it is unusable.
+func restoredPanelFrame(_ saved: String?, visible: NSRect) -> NSRect? {
+    guard let saved else { return nil }
+    let frame = NSRectFromString(saved)
+    guard frame.width > 0, frame.height > 0, frame.intersects(visible) else { return nil }
+    let limits = panelSizeLimits(in: visible)
+    let size = NSSize(
+        width: min(max(frame.width, limits.min.width), limits.max.width),
+        height: min(max(frame.height, limits.min.height), limits.max.height)
+    )
+    return NSRect(origin: clampedOrigin(frame.origin, size: size, in: visible), size: size)
+}
+
+/// A thin strip along one side of the panel that resizes it when dragged.
+final class PanelResizeHandle: NSView {
+    let edges: PanelEdges
+    var onBegin: (() -> Void)?
+    var onDrag: ((CGFloat, CGFloat) -> Void)?
+    var onEnd: (() -> Void)?
+    private var startMouse = NSPoint.zero
+
+    init(edges: PanelEdges) {
+        self.edges = edges
+        super.init(frame: .zero)
+        setAccessibilityElement(false)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private var cursor: NSCursor {
+        edges.contains(.left) || edges.contains(.right) ? .resizeLeftRight : .resizeUpDown
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: cursor)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: bounds, options: [.cursorUpdate, .activeAlways, .inVisibleRect], owner: self, userInfo: nil
+        ))
+    }
+
+    override func cursorUpdate(with event: NSEvent) { cursor.set() }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        startMouse = NSEvent.mouseLocation
+        onBegin?()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let mouse = NSEvent.mouseLocation
+        onDrag?(mouse.x - startMouse.x, mouse.y - startMouse.y)
+    }
+
+    override func mouseUp(with event: NSEvent) { onEnd?() }
 }
 
 /// The icon sits where the panel's top-right corner was, and the panel opens
@@ -492,6 +597,8 @@ final class AppDel: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
     var activeScreen: NSScreen!
     var expanded = true
     var panelSize = NSSize(width: panelWidth, height: panelMaxHeight)
+    var resizeHandles: [PanelResizeHandle] = []
+    var resizeStartFrame = NSRect.zero
     var currentAudioPath = ""
     var lastFileSize: UInt64 = 0
     var lastFileGrowthAt = Date()
@@ -531,7 +638,15 @@ final class AppDel: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
     }
 
     func makeWindow() {
-        let frame = defaultPanelFrame(in: activeScreen.visibleFrame)
+        var frame = defaultPanelFrame(in: activeScreen.visibleFrame)
+        // Open where and as large as the panel was last left.
+        let saved = UserDefaults.standard.string(forKey: panelFrameDefaultsKey)
+        if let saved,
+           let screen = NSScreen.screens.first(where: { NSRectFromString(saved).intersects($0.visibleFrame) }),
+           let restored = restoredPanelFrame(saved, visible: screen.visibleFrame) {
+            activeScreen = screen
+            frame = restored
+        }
         panelSize = frame.size
         win = NotesPanel(
             contentRect: frame,
@@ -598,6 +713,54 @@ final class AppDel: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
         logoView.onMove = { [weak self] origin in self?.moveWindow(to: origin) }
         logoView.isHidden = true
         root.addSubview(logoView)
+        makeResizeHandles()
+    }
+
+    /// Thin strips on all four sides, above the page, resize the expanded panel.
+    func makeResizeHandles() {
+        let bounds = root.bounds
+        let edge = panelResizeEdge
+        let strips: [(PanelEdges, NSRect, NSView.AutoresizingMask)] = [
+            (.left, NSRect(x: 0, y: 0, width: edge, height: bounds.height), [.height, .maxXMargin]),
+            (.right, NSRect(x: bounds.width - edge, y: 0, width: edge, height: bounds.height), [.height, .minXMargin]),
+            (.top, NSRect(x: edge, y: bounds.height - edge, width: bounds.width - edge * 2, height: edge), [.width, .minYMargin]),
+            (.bottom, NSRect(x: edge, y: 0, width: bounds.width - edge * 2, height: edge), [.width, .maxYMargin]),
+        ]
+        for (edges, frame, mask) in strips {
+            let handle = PanelResizeHandle(edges: edges)
+            handle.frame = frame
+            handle.autoresizingMask = mask
+            handle.onBegin = { [weak self] in
+                guard let self else { return }
+                self.resizeStartFrame = self.win.frame
+            }
+            handle.onDrag = { [weak self] dx, dy in self?.resizePanel(edges, dx: dx, dy: dy) }
+            handle.onEnd = { [weak self] in self?.finishResize() }
+            root.addSubview(handle)
+            resizeHandles.append(handle)
+        }
+    }
+
+    func resizePanel(_ edges: PanelEdges, dx: CGFloat, dy: CGFloat) {
+        guard expanded, !closing else { return }
+        let frame = resizedPanelFrame(resizeStartFrame, edges: edges, dx: dx, dy: dy, visible: activeScreen.visibleFrame)
+        adjustingFrame = true
+        win.setFrame(frame, display: true)
+        adjustingFrame = false
+        panelSize = frame.size
+    }
+
+    func finishResize() {
+        guard expanded, !closing else { return }
+        panelSize = win.frame.size
+        savePanelFrame()
+        win.invalidateShadow()
+    }
+
+    /// Remembers the expanded panel's place and size for the next recording.
+    func savePanelFrame() {
+        guard expanded, win.frame.size == panelSize else { return }
+        UserDefaults.standard.set(NSStringFromRect(win.frame), forKey: panelFrameDefaultsKey)
     }
 
     func loadPage() {
@@ -683,6 +846,7 @@ final class AppDel: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
             frame = NSRect(origin: clampedOrigin(collapsedOrigin(fromPanel: current), size: size, in: activeScreen.visibleFrame), size: size)
         }
         glass.isHidden = !value
+        resizeHandles.forEach { $0.isHidden = !value }
         logoView.isHidden = value
         logoView.frame = root.bounds
         win.hasShadow = value
@@ -703,10 +867,12 @@ final class AppDel: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
         guard !adjustingFrame, let win else { return }
         if let screen = win.screen { activeScreen = screen }
         let clamped = clampedOrigin(win.frame.origin, size: win.frame.size, in: activeScreen.visibleFrame)
-        guard clamped != win.frame.origin else { return }
-        adjustingFrame = true
-        win.setFrameOrigin(clamped)
-        adjustingFrame = false
+        if clamped != win.frame.origin {
+            adjustingFrame = true
+            win.setFrameOrigin(clamped)
+            adjustingFrame = false
+        }
+        savePanelFrame()
     }
 
     /// While only the icon shows, its swells follow the sound level (twice a
@@ -988,6 +1154,28 @@ if arguments.contains("--self-test") {
     assert(logo.amplitude > before && logo.amplitude <= before * 1.12 + 0.0001)
     logo.setLive(false)
     assert(logo.amplitude == 1)
+
+    // Resizing: only the dragged side moves, within limits and on screen.
+    let desk = NSRect(x: 0, y: 0, width: 1440, height: 875)
+    let start = NSRect(x: 1044, y: 99, width: 380, height: 760)
+    let wider = resizedPanelFrame(start, edges: .left, dx: -200, dy: 0, visible: desk)
+    assert(wider == NSRect(x: 844, y: 99, width: 580, height: 760))
+    let widest = resizedPanelFrame(start, edges: .left, dx: -2000, dy: 0, visible: desk)
+    assert(widest.width == 864 && widest.maxX == start.maxX)
+    let narrow = resizedPanelFrame(start, edges: .left, dx: 300, dy: 0, visible: desk)
+    assert(narrow.width == panelResizeMinSize.width && narrow.maxX == start.maxX)
+    let shorter = resizedPanelFrame(start, edges: .bottom, dx: 0, dy: 300, visible: desk)
+    assert(shorter.height == 460 && shorter.maxY == start.maxY)
+    let lowest = resizedPanelFrame(start, edges: .bottom, dx: 0, dy: -500, visible: desk)
+    assert(lowest.minY == screenMargin && lowest.maxY == start.maxY)
+    let right = resizedPanelFrame(NSRect(x: 600, y: 99, width: 380, height: 760), edges: .right, dx: 120, dy: 0, visible: desk)
+    assert(right == NSRect(x: 600, y: 99, width: 500, height: 760))
+    // A saved frame comes back fitted to the screen, or not at all.
+    assert(restoredPanelFrame(NSStringFromRect(wider), visible: desk) == wider)
+    assert(restoredPanelFrame(NSStringFromRect(NSRect(x: 5000, y: 0, width: 400, height: 400)), visible: desk) == nil)
+    assert(restoredPanelFrame(nil, visible: desk) == nil)
+    let oversized = restoredPanelFrame(NSStringFromRect(NSRect(x: 0, y: 0, width: 3000, height: 3000)), visible: desk)!
+    assert(oversized.width == 864 && oversized.height == desk.height - screenMargin * 2)
 
     let screen = NSRect(x: 0, y: 0, width: 1440, height: 875)
     let frame = defaultPanelFrame(in: screen)

@@ -148,7 +148,9 @@ const NOTES_INSTRUCTION = [
   "Return the complete updated notes as GitHub-flavored Markdown in the requested language: zh means Simplified Chinese, en means English.",
   "Keep every point from previousNotes that is still valid, merge new points into the right section, and correct a point when the meeting corrects it. Never invent facts, names, numbers, owners, dates or decisions.",
   "Organize by what matters: decisions, action items, open questions, and the topics discussed. Use ## headings, bullet lists, and a table when there are owners, dates or options to compare.",
-  "When the meeting describes an architecture, a flow or a sequence, add one small Mermaid diagram in a ```mermaid code block (flowchart or sequenceDiagram). Use plain node labels. Do not add a diagram otherwise.",
+  "When the meeting describes an architecture, a flow or a sequence, add a small Mermaid diagram in a ```mermaid code block. Do not add a diagram otherwise.",
+  "The notes are read in a narrow, tall panel, so every diagram must read top to bottom: use `flowchart TD` (never LR, and no side-by-side subgraphs) or a `sequenceDiagram` with at most 4 participants.",
+  "Keep each diagram to at most 10 nodes with short plain labels (about 12 Chinese characters or 4 English words); put details in the bullets, not the nodes. When several topics need a diagram, draw one small diagram per topic under its heading instead of one large map.",
   "Be concise: at most about 600 English words or 1200 Chinese characters. No preamble, no closing remarks, and do not wrap the whole answer in a code block.",
 ].join("\n");
 

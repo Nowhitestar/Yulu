@@ -317,7 +317,10 @@ attempt. The snapshot contains no OAuth token or API key. An unbound attempt
 created before this snapshot existed must be recorded again; Yulu never fills
 missing authority from the current Settings.
 
-Drag the empty part of the panel's header to move it. The down arrow collapses it
+Drag the empty part of the panel's header to move it, and drag any of its edges
+to resize it: from 320 × 360 points up to 60% of the screen's width and its full
+height. The next recording opens the panel where and as large as you left it.
+The down arrow collapses it
 to the Yulu icon in the same corner, whose mark keeps writing and follows the
 sound while the meeting is recorded; click the icon to open it again, or drag it
 to move it. The red square stops the recording; the panel
@@ -355,7 +358,13 @@ update runs when the recording stops.
 A changed section is briefly highlighted. A failed update keeps the earlier
 notes and shows a quiet line; the next update is a new request, never another
 model or provider. Notes can include lists, tables and Mermaid diagrams, which
-are drawn on the Mac.
+are drawn on the Mac. Live notes ask for small top-to-bottom diagrams that suit
+the narrow panel. A diagram is never shrunk below readable text (11 points): a
+wider one scrolls sideways, with the hidden side fading out. Click a diagram, or
+focus it and press Return, to open it full size over the notes: pinch, ⌘+ / ⌘−
+or the buttons zoom, dragging or scrolling pans, **Fit** shows all of it, the
+percentage returns to actual size, and Esc or × goes back. The recording's
+**Notes** tab works the same way.
 
 Choose `中` or `EN` in the panel's header to write the notes in Chinese or
 English; switching rewrites them in the other language. The default comes from

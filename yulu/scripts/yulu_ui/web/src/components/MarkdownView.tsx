@@ -1,4 +1,5 @@
-import ReactMarkdown from "react-markdown";
+import { memo } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { MermaidDiagram } from "./MermaidDiagram.js";
 import "./MarkdownView.css";
@@ -19,6 +20,21 @@ function mermaidSource(pre: HastNode | undefined): string | null {
   return (code?.children ?? []).map((child) => (child.type === "text" ? child.value ?? "" : "")).join("");
 }
 
+// Module-level, so a re-render never hands React a new component type for
+// <pre>: that would unmount and redraw every diagram (and close its viewer).
+const REMARK_PLUGINS = [remarkGfm];
+const COMPONENTS: Components = {
+  a: ({ children, href }) => (
+    <a href={href} target="_blank" rel="noopener noreferrer">
+      {children}
+    </a>
+  ),
+  pre: ({ children, node }) => {
+    const source = mermaidSource(node as HastNode | undefined);
+    return source !== null ? <MermaidDiagram source={source} /> : <pre>{children}</pre>;
+  },
+};
+
 export interface MarkdownViewProps {
   text: string;
 }
@@ -38,25 +54,12 @@ export interface MarkdownViewProps {
  * A ```mermaid block becomes a diagram drawn locally in strict mode; anything
  * else stays a code block.
  */
-export function MarkdownView({ text }: MarkdownViewProps) {
+export const MarkdownView = memo(function MarkdownView({ text }: MarkdownViewProps) {
   return (
     <div className="markdown-body">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          a: ({ children, href }) => (
-            <a href={href} target="_blank" rel="noopener noreferrer">
-              {children}
-            </a>
-          ),
-          pre: ({ children, node }) => {
-            const source = mermaidSource(node as HastNode | undefined);
-            return source !== null ? <MermaidDiagram source={source} /> : <pre>{children}</pre>;
-          },
-        }}
-      >
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={COMPONENTS}>
         {text}
       </ReactMarkdown>
     </div>
   );
-}
+});
