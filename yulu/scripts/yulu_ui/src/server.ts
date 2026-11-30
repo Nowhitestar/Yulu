@@ -37,6 +37,9 @@ import {
   RecordingPipelinePolicyDisabledError,
 } from "./recordingPipeline.js";
 import { startRecordingEventInbox } from "./recordingEventInbox.js";
+import { audioContentType } from "./recordingAudio.js";
+import { AudioArchive } from "./audioArchive.js";
+import { MacAudioCodec } from "./audioCodec.js";
 import { migrateLegacyAgentQueue } from "./legacyQueueMigration.js";
 import { acquireHostInstanceLock, type HostInstanceLock } from "./hostInstanceLock.js";
 import { RealtimeTranscriptionCoordinator } from "./realtimeTranscription.js";
@@ -345,6 +348,14 @@ async function startLockedServer(
     },
   });
   void xaiCredentials.status().catch(() => {});
+  const audioArchive = new AudioArchive({
+    moviesDir: runtimePaths.moviesDir,
+    dictationDir: join(runtimePaths.moviesDir, "Dictation"),
+    archiveFormat: () => configManager.read().audio.archive_format,
+    host: hostStore,
+    codec: new MacAudioCodec(),
+    pubsub: appPubSub,
+  });
   const recordingPipeline = new RecordingPipeline({
     store: hostStore,
     artifacts: artifactStore,
@@ -360,7 +371,9 @@ async function startLockedServer(
     // disclosure and model; a disconnected source waits without fallback.
     xaiSummaryCredentialSource: () => agentConnections.selectedXaiCredentialSource(),
     supportedAgentSummaryAdapter,
+    onRecordingProcessed: (stem) => audioArchive.recordingProcessed(stem),
   });
+  audioArchive.recover();
   if (localCaption.status().installed && configManager.read().transcription.engine === "local") {
     void localCaption.warm().catch((error) => {
       console.warn(`[yulu_ui] local caption warm-up failed: ${(error as Error).message}`);
@@ -400,6 +413,7 @@ async function startLockedServer(
     host:      hostStore,
     artifacts: artifactStore,
     recordingPipeline,
+    audioArchive,
     localCaption,
     audioTranscription,
     xaiCredentials,
@@ -680,6 +694,7 @@ async function startLockedServer(
     inboxWatcher.stop();
     try { await realtimeTranscription.close(); } catch { /* preserve the listen error */ }
     try { await recordingPipeline.close(); } catch { /* preserve the listen error */ }
+    audioArchive.close();
     xaiCredentials.close();
     try { hostStore.close(); } catch { /* best effort */ }
     throw error;
@@ -698,6 +713,7 @@ async function startLockedServer(
     inboxWatcher.stop();
     try { await realtimeTranscription.close(); } catch { /* preserve the startup error */ }
     try { await recordingPipeline.close(); } catch { /* preserve the startup error */ }
+    audioArchive.close();
     xaiCredentials.close();
     await new Promise<void>((resolve) => http.close(() => resolve()));
     try { hostStore.close(); } catch { /* best effort */ }
@@ -717,6 +733,7 @@ async function startLockedServer(
           recordingEventInbox.stop();
           await realtimeTranscription.close();
           await recordingPipeline.close();
+          audioArchive.close();
           xaiCredentials.close();
           await new Promise<void>((resolve) => {
             let completed = false;
@@ -776,9 +793,12 @@ function listenHttp(http: HttpServer, port: number, host: string): Promise<void>
 function streamAudio(req: Request, baseDir: string): Response {
   const url = new URL(req.url);
   const file = basename(url.pathname);
+  // Only recording audio is served here: the capture's WAV or its AAC file.
+  if (!/\.(wav|m4a)$/i.test(file)) return new Response("not found", { status: 404 });
   const path = join(baseDir, file);
   if (!existsSync(path)) return new Response("not found", { status: 404 });
   const stat = statSync(path);
+  const contentType = audioContentType(path);
   const range = req.headers.get("range");
   if (!range) {
     const body = Readable.toWeb(createReadStream(path)) as unknown as ReadableStream;
@@ -786,7 +806,7 @@ function streamAudio(req: Request, baseDir: string): Response {
       status: 200,
       headers: {
         "Content-Length": String(stat.size),
-        "Content-Type": "audio/wav",
+        "Content-Type": contentType,
         "Accept-Ranges": "bytes",
         "Cache-Control": "no-cache",
       },
@@ -802,7 +822,7 @@ function streamAudio(req: Request, baseDir: string): Response {
       "Content-Range":  `bytes ${start}-${end}/${stat.size}`,
       "Accept-Ranges":  "bytes",
       "Content-Length": String(end - start + 1),
-      "Content-Type":   "audio/wav",
+      "Content-Type":   contentType,
       "Cache-Control":  "no-cache",
     },
   });

@@ -18,6 +18,7 @@ import {
 } from "../hostStore.js";
 import { runRecordAudio, stopRecordingAndEnqueue } from "../recordingCommand.js";
 import { CURRENT_ONBOARDING_COMPLETION_REQUIREMENTS } from "../onboarding.js";
+import { recordingAudioFile } from "../recordingAudio.js";
 
 const MICROPHONE_SETTINGS = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
 const ACTIVATION_RECORDING_COMMAND_TIMEOUT_MS = 30_000;
@@ -526,7 +527,7 @@ function activatedStatus(
 ) {
   const safeStem = basename(evidence.recordingStem) === evidence.recordingStem;
   const sourceArtifacts = {
-    audio: safeStem && existsSync(join(ctx.paths.moviesDir, `${evidence.recordingStem}.wav`)),
+    audio: safeStem && recordingAudioFile(ctx.paths.moviesDir, evidence.recordingStem) !== null,
     transcript: safeStem && existsSync(join(ctx.paths.moviesDir, `${evidence.recordingStem}.transcript.txt`)),
     summary: safeStem && existsSync(join(ctx.paths.moviesDir, `${evidence.recordingStem}.summary.md`)),
   };

@@ -24,3 +24,4 @@ out*, and *why*. Implementation details belong in the matching spec under
 | [011](011-explicit-live-caption-translation.md) | Explicit live-caption translation | Superseded by [ADR-012](012-live-notes.md) | 2026-11-19 |
 | [012](012-live-notes.md) | Live notes replace live captions | Accepted; the `none` default superseded by [ADR-013](013-live-notes-on-by-default.md) | 2026-11-19 |
 | [013](013-live-notes-on-by-default.md) | Live notes on by default | Accepted | 2026-11-20 |
+| [014](014-compressed-recording-audio.md) | Compressed recording audio and manual audio cleanup | Accepted | 2026-11-30 |

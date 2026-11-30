@@ -129,6 +129,8 @@ export const ConfigSchema = z.object({
     silence_duration_sec: z.number().default(300),
     backend: z.string().optional(),
     half_duplex: z.boolean().optional(),
+    // How a recording is kept once processed (ADR-014): AAC `.m4a` or the WAV.
+    archive_format: z.enum(["aac", "wav"]).default("aac"),
   }).default({}),
   transcription: z.object({
     engine: z.enum(["local", "xai"]).default("local"),

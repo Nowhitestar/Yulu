@@ -67,8 +67,11 @@ spooled and replayed. Do not add a fallback AI path to the capture process.
 ## Invariants
 
 1. `Yulu.app` is the macOS capture and TCC identity.
-2. Completed recordings must be absolute WAV paths inside the configured
-   recordings root and match `<title>_YYYYMMDD_HHMMSS.wav`.
+2. Completion events name absolute WAV paths inside the configured
+   recordings root that match `<title>_YYYYMMDD_HHMMSS.wav`. Once its task
+   completes, a recording's audio may become the verified AAC `<stem>.m4a`, or
+   be removed by the attendee with `<stem>.audio-removed.json`; the stem stays
+   the recording's identity (ADR-014).
 3. Automatic completion is idempotent. Replaying the same event must resolve to
    the same durable task.
 4. Only the current task lease may advance progress or commit.
@@ -100,6 +103,7 @@ spooled and replayed. Do not add a fallback AI path to the capture process.
 | Questions about meetings | the user's own Agent | that Agent's history, via Yulu MCP tools |
 | Dictation text | explicitly enabled xAI text provider | `transcription.dictation.text_provider`/`text_model` plus the dictated-text disclosure receipt |
 | Live notes | xAI text provider, on by default; sends only after the live notes disclosure (ADR-012, ADR-013) | `transcription.live_notes.provider`/`model` plus the live notes disclosure receipt; `<stem>.notes.md` and `<stem>.mynotes.json` next to the recording |
+| Recording audio storage | Host (`audioArchive.ts`) | `audio.archive_format` (default `aac`); `<stem>.wav`, `<stem>.m4a` or `<stem>.audio-removed.json`; cleanup only on the attendee's confirmed request (ADR-014) |
 | Search, prompts, glossary | Yulu local data | local SQLite and recording sidecars |
 
 ## Prefer MCP for Agent actions

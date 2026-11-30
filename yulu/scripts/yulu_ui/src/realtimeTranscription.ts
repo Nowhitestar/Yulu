@@ -14,6 +14,7 @@ import {
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { SourceSeparatedResampler } from "./pcmResampler.js";
+import { recordingSidecarPath } from "./recordingAudio.js";
 import type {
   CaptionSource,
   StreamingCaptionEngine,
@@ -280,11 +281,11 @@ function isLanguageContractRejection(error: unknown): boolean {
 }
 
 function sidecarPath(audioPath: string): string {
-  return audioPath.replace(/\.wav$/i, ".realtime.transcript.txt");
+  return recordingSidecarPath(audioPath, ".realtime.transcript.txt");
 }
 
 function coveragePath(audioPath: string): string {
-  return audioPath.replace(/\.wav$/i, ".realtime.coverage.json");
+  return recordingSidecarPath(audioPath, ".realtime.coverage.json");
 }
 
 /** A live transcript may stand in for a full pass only when it covers nearly

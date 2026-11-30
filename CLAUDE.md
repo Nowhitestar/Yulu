@@ -37,8 +37,9 @@ Yulu. The accepted decisions are [`ADR-005`](yulu/spec/adr/005-agent-native-dura
 [`ADR-007`](yulu/spec/adr/007-explicit-audio-transcription-engines.md),
 [`ADR-009`](yulu/spec/adr/009-grok-cli-compatible-xai-oauth.md),
 [`ADR-010`](yulu/spec/adr/010-retire-yulu-conversation.md),
-[`ADR-012`](yulu/spec/adr/012-live-notes.md), and
-[`ADR-013`](yulu/spec/adr/013-live-notes-on-by-default.md).
+[`ADR-012`](yulu/spec/adr/012-live-notes.md),
+[`ADR-013`](yulu/spec/adr/013-live-notes-on-by-default.md), and
+[`ADR-014`](yulu/spec/adr/014-compressed-recording-audio.md).
 
 ### Constraints
 
@@ -235,6 +236,7 @@ User's own Agent -> authenticated Yulu MCP -> local meetings and summaries
 | `recordingPipeline.ts` | Validation, idempotency, claims, transcript commit, summary dispatch, recovery |
 | `agentGateway.ts` | Supported Agent invocation, connector boundary, and required-tool audit; legacy Hermes delivery audit compatibility |
 | `artifactStore.ts` | Task staging and independent transcript/summary commits |
+| `recordingAudio.ts` / `audioArchive.ts` | A recording's current audio file, AAC conversion after processing, and manual audio cleanup |
 | `recordingEventInbox.ts` | Replay completion events after Host downtime |
 | `agentRuntime.ts` | Supported local Agent runtime resolution for explicitly selected capabilities |
 | prompt/glossary/search stores | Local context and discovery |
@@ -256,8 +258,11 @@ inputs, not the installed App's owners. Keep the Capture signing/TCC identifier
 
 ### Durable and security invariants
 
-1. Completed recordings are real absolute WAV paths within the configured
-   recording root and follow the recording stem contract.
+1. Completion events name real absolute WAV paths within the configured
+   recording root that follow the recording stem contract. After its task
+   completes, a recording's audio may be the verified AAC `<stem>.m4a` or,
+   after a manual cleanup, removed with `<stem>.audio-removed.json`; the stem
+   stays the recording's identity (ADR-014).
 2. Only the current attempt lease can mutate a task.
 3. The selected Yulu audio engine produces the transcript, which the Host commits
    before pinned Summary Provider work. Summary Providers never perform production
@@ -300,6 +305,9 @@ sending -> delivery_reported -> completed
   instead of transcribing again.
 - ADR-013 turns live notes on by default (superseding ADR-012's `none`
   default); the disclosure and xAI connection are still required.
+- ADR-014 saves processed recordings as AAC `.m4a` (`audio.archive_format`,
+  default `aac`) and adds manual audio cleanup; Yulu never deletes audio on
+  its own.
 - ADR-002 remains relevant for glossary data; the selected audio engine consumes that context.
 - Historical ADR bodies remain history and must not be treated as active
   implementation instructions.
@@ -322,6 +330,8 @@ sending -> delivery_reported -> completed
 - Calling Notion without task opt-in, Host begin authorization, and Host result
   commit.
 - Retrying `delivery_unverified` work before reconciling the destination.
+- Converting or removing a recording's audio while a task, manual action or
+  capture still uses it, or removing audio without the attendee's confirmation.
 
 ## Project Skills
 

@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import type { AgentTask, ArtifactRecord } from "./hostStore.js";
+import { recordingStemOf } from "./recordingAudio.js";
 
 const MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024;
 const MAX_SUMMARY_BYTES = 2 * 1024 * 1024;
@@ -142,7 +143,7 @@ export class ArtifactStore {
     if (!isInside(this.moviesDir, path)) {
       throw new Error("transcript target escapes the recordings directory");
     }
-    if (basename(task.audioPath, ".wav") !== task.recordingStem) {
+    if (recordingStemOf(task.audioPath) !== task.recordingStem) {
       throw new Error("recording stem does not match the audio artifact");
     }
     const transcript = readRequiredText(path, "transcript", MAX_TRANSCRIPT_BYTES).trimEnd();
@@ -169,7 +170,7 @@ export class ArtifactStore {
   ): ArtifactRecord {
     const text = transcript.trim();
     if (!text) throw new Error("transcription returned an empty transcript");
-    if (basename(task.audioPath, ".wav") !== task.recordingStem) {
+    if (recordingStemOf(task.audioPath) !== task.recordingStem) {
       throw new Error("recording stem does not match the audio artifact");
     }
     const content = `${text}\n`;
@@ -195,7 +196,7 @@ export class ArtifactStore {
     const workspace = this.workspace(task.id);
     const transcript = readRequiredText(workspace.transcriptPath, "transcript", MAX_TRANSCRIPT_BYTES);
     const summary = readRequiredText(workspace.summaryPath, "summary", MAX_SUMMARY_BYTES);
-    if (basename(task.audioPath, ".wav") !== task.recordingStem) {
+    if (recordingStemOf(task.audioPath) !== task.recordingStem) {
       throw new Error("recording stem does not match the audio artifact");
     }
     const transcriptPath = join(this.moviesDir, `${task.recordingStem}.transcript.txt`);
@@ -292,7 +293,7 @@ export class ArtifactStore {
   }
 
   rejectCommittedSummary(task: AgentTask, record: ArtifactRecord): void {
-    if (basename(task.audioPath, ".wav") !== task.recordingStem) {
+    if (recordingStemOf(task.audioPath) !== task.recordingStem) {
       throw new Error("recording stem does not match the audio artifact");
     }
     const summaryPath = join(this.moviesDir, `${task.recordingStem}.summary.md`);

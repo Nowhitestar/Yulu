@@ -1,6 +1,6 @@
 import { readSavedLiveNotes } from "../liveNotes.js";
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve, relative, isAbsolute } from "node:path";
+import { basename, join, resolve, relative, isAbsolute } from "node:path";
 import { z } from "zod";
 import {
   recordingDateFromStem,
@@ -22,11 +22,24 @@ import {
   writeTagsSidecar,
 } from "../recordingMeta.js";
 import { loadGlossaryContract } from "../glossaryContract.js";
+import {
+  audioDurationSeconds,
+  isRecordingStem,
+  listRecordingEntries,
+  readAudioRemoved,
+  recordingActionLocks,
+  recordingAudioFile,
+  recordingAudioPath,
+  recordingExists,
+  type AudioRemovedRecord,
+  type RecordingAudioFile,
+} from "../recordingAudio.js";
 
 // Every recording is a meeting now (voicemails were unified into meetings and
 // the separate voicemails/ directory was merged into the root). A recording is
-// any `<title>_YYYYMMDD_HHMMSS.wav` in the recordings root.
-const REC_FILE_RE = /^(.+?)_(\d{8})_(\d{6})\.wav$/;
+// a `<title>_YYYYMMDD_HHMMSS` stem in the recordings root whose audio is
+// `<stem>.wav`, `<stem>.m4a`, or was removed by the attendee (ADR-014).
+const REC_STEM_RE = /^(.+?)_(\d{8})_(\d{6})$/;
 interface SummaryTemplateOption {
   id: string;
   slug: string;
@@ -41,7 +54,8 @@ interface SummaryPromptSnapshot {
   content: string;
 }
 
-const manualActionLocks = new Map<string, string>();
+// Shared with audio compression, which must not overlap a manual action.
+const manualActionLocks = recordingActionLocks;
 
 const ACTIVE_AGENT_TASK_STATES = new Set([
   "queued", "awaiting_agent", "awaiting_provider", "running", "transcript_committed", "artifacts_committed",
@@ -81,10 +95,7 @@ function isInside(parent: string, child: string): boolean {
 }
 
 function assertRootRecordingStem(stem: string): void {
-  if (
-    !stem || stem.includes("/") || stem.includes("\\") || basename(stem) !== stem ||
-    !REC_FILE_RE.test(`${stem}.wav`)
-  ) {
+  if (!stem || !isRecordingStem(stem)) {
     throw new TRPCError({ code: "BAD_REQUEST", message: "Share Action requires a root-level recording stem" });
   }
 }
@@ -105,54 +116,6 @@ function firstWordsOf(path: string): string | null {
     return raw.length <= 80 ? raw : raw.slice(0, 80) + "…";
   } catch {
     return null;
-  }
-}
-
-function wavDurationSeconds(path: string): number | null {
-  let fd: number | null = null;
-  try {
-    const stat = statSync(path);
-    if (stat.size < 44) return null;
-    fd = openSync(path, "r");
-    const header = Buffer.alloc(12);
-    if (readSync(fd, header, 0, header.length, 0) < header.length) return null;
-    if (
-      header.subarray(0, 4).toString("ascii") !== "RIFF" ||
-      header.subarray(8, 12).toString("ascii") !== "WAVE"
-    ) {
-      return null;
-    }
-
-    let offset = 12;
-    let byteRate = 0;
-    let dataBytes: number | null = null;
-    const chunkHeader = Buffer.alloc(8);
-    while (offset + 8 <= stat.size) {
-      if (readSync(fd, chunkHeader, 0, chunkHeader.length, offset) < chunkHeader.length) break;
-      const chunkId = chunkHeader.subarray(0, 4).toString("ascii");
-      const chunkSize = chunkHeader.readUInt32LE(4);
-      offset += 8;
-
-      if (chunkId === "fmt " && chunkSize >= 12) {
-        const fmt = Buffer.alloc(Math.min(chunkSize, 16));
-        if (readSync(fd, fmt, 0, fmt.length, offset) >= 12) {
-          byteRate = fmt.readUInt32LE(8);
-          if (byteRate > 0 && dataBytes !== null) break;
-        }
-      } else if (chunkId === "data") {
-        dataBytes = chunkSize;
-        if (byteRate > 0) break;
-      }
-
-      offset += chunkSize + (chunkSize % 2);
-    }
-
-    if (!byteRate || dataBytes === null) return null;
-    return dataBytes / byteRate;
-  } catch {
-    return null;
-  } finally {
-    if (fd !== null) closeSync(fd);
   }
 }
 
@@ -197,8 +160,8 @@ function wavHealthError(path: string): string | null {
   }
 }
 
-function recordingStatus(stem: string, wavPath: string, host?: HostStore): RecordingStatus {
-  const task = currentAgentTask(stem, host, dirname(wavPath));
+function recordingStatus(dir: string, stem: string, audio: RecordingAudioFile | null, host?: HostStore): RecordingStatus {
+  const task = currentAgentTask(stem, host, dir);
   if (task) {
     if (task.state === "queued") return { status: "agent_queued" };
     if (task.state === "awaiting_agent") return { status: "awaiting_agent", statusError: task.error ?? undefined };
@@ -214,7 +177,8 @@ function recordingStatus(stem: string, wavPath: string, host?: HostStore): Recor
     if (task.phase === "transcribing") return { status: "transcribing" };
     return { status: "summarizing" };
   }
-  const wavError = wavHealthError(wavPath);
+  // A compressed file was verified when it was written; a removed one is gone.
+  const wavError = audio?.format === "wav" ? wavHealthError(audio.path) : null;
   if (wavError) return { status: "recording_failed", statusError: wavError };
   return { status: "idle" };
 }
@@ -282,7 +246,12 @@ interface Row {
   title: string | null;
   tags: string[];
   recordedAt: string | null;
-  wavPath: string;
+  /** The recording's current audio file (`.wav` or `.m4a`); null once removed. */
+  audioPath: string | null;
+  audioFormat: RecordingAudioFile["format"] | null;
+  audioRemoved: boolean;
+  /** Earlier name of `audioPath`, kept for existing clients. */
+  wavPath: string | null;
   sizeBytes: number;
   durationSeconds: number | null;
   mtimeMs: number;
@@ -364,7 +333,7 @@ function readSpeakerSidecar(dir: string, stem: string): SpeakerSidecar | null {
 }
 
 function requireRecording(dir: string, stem: string): void {
-  if (!existsSync(join(dir, `${stem}.wav`))) {
+  if (!isRecordingStem(stem) || !recordingExists(dir, stem)) {
     throw new TRPCError({ code: "NOT_FOUND", message: `recording not found: ${stem}` });
   }
 }
@@ -561,31 +530,53 @@ function resolveTitle(dir: string, stem: string, derived: string | null): string
   return readTitleSidecar(join(dir, `${stem}.title`)) ?? derived;
 }
 
+interface RecordingAudioState {
+  audio: RecordingAudioFile | null;
+  removed: AudioRemovedRecord | null;
+  sizeBytes: number;
+  mtimeMs: number;
+  durationSeconds: number | null;
+}
+
+/** The audio side of a recording; its file times order the recordings list. */
+function recordingAudioState(dir: string, stem: string, audio = recordingAudioFile(dir, stem)): RecordingAudioState {
+  if (audio) {
+    const stat = statSync(audio.path);
+    return { audio, removed: null, sizeBytes: stat.size, mtimeMs: stat.mtimeMs, durationSeconds: audioDurationSeconds(audio) };
+  }
+  const removed = readAudioRemoved(dir, stem);
+  let mtimeMs = 0;
+  try { mtimeMs = statSync(join(dir, `${stem}.audio-removed.json`)).mtimeMs; } catch { /* listed meanwhile */ }
+  // The record keeps the removed file's time, so the recording keeps its place.
+  return { audio: null, removed, sizeBytes: 0, mtimeMs: removed?.mtimeMs ?? mtimeMs, durationSeconds: removed?.durationSeconds ?? null };
+}
+
 function listRecordings(dir: string, host?: HostStore): Row[] {
   if (!existsSync(dir)) return [];
   const out: Row[] = [];
-  for (const f of readdirSync(dir)) {
-    const m = f.match(REC_FILE_RE);
-    if (!m) continue;
-    const [, title, date, time] = m;
-    const stem = f.slice(0, -4);
-      const wavPath = join(dir, f);
-      const stat = statSync(wavPath);
-      const transcriptPath = join(dir, `${stem}.transcript.txt`);
-      const currentStatus = recordingStatus(stem, wavPath, host);
-      out.push({
-        stem,
-        title: resolveTitle(dir, stem, title!),
+  for (const entry of listRecordingEntries(dir)) {
+    const { stem, title, date, time } = entry;
+    let audio: RecordingAudioState;
+    try { audio = recordingAudioState(dir, stem, entry.audio); } catch { continue; }
+    const transcriptPath = join(dir, `${stem}.transcript.txt`);
+    const currentStatus = recordingStatus(dir, stem, audio.audio, host);
+    out.push({
+      stem,
+      title: resolveTitle(dir, stem, title),
       tags: readTagsSidecar(join(dir, `${stem}.tags.json`)),
-      recordedAt: isoFromStem(date!, time!),
-      wavPath, sizeBytes: stat.size, mtimeMs: stat.mtimeMs,
-      durationSeconds: wavDurationSeconds(wavPath),
+      recordedAt: isoFromStem(date, time),
+      audioPath: audio.audio?.path ?? null,
+      audioFormat: audio.audio?.format ?? null,
+      audioRemoved: audio.audio === null,
+      wavPath: audio.audio?.path ?? null,
+      sizeBytes: audio.sizeBytes, mtimeMs: audio.mtimeMs,
+      durationSeconds: audio.durationSeconds,
       hasTranscript: existsSync(transcriptPath),
       hasSummary: hasCurrentSummary(dir, stem),
       hasRealtime: existsSync(join(dir, `${stem}.realtime.transcript.txt`)),
-        firstWords: firstWordsOf(transcriptPath),
-        status: currentStatus.status, statusError: currentStatus.statusError,
-      });
+      firstWords: firstWordsOf(transcriptPath),
+      status: currentStatus.status, statusError: currentStatus.statusError,
+    });
   }
   return out;
 }
@@ -608,25 +599,27 @@ export const recordingsRouter = router({
     .input(z.object({ stem: z.string() }))
     .query(({ ctx, input }) => {
       const dir = ctx.paths.moviesDir;
-      const wav = join(dir, `${input.stem}.wav`);
-      if (!existsSync(wav)) throw new TRPCError({ code: "NOT_FOUND", message: `recording not found: ${input.stem}` });
+      if (!isRecordingStem(input.stem) || !recordingExists(dir, input.stem)) {
+        throw new TRPCError({ code: "NOT_FOUND", message: `recording not found: ${input.stem}` });
+      }
       const read = (suffix: string) => {
         const p = join(dir, `${input.stem}${suffix}`);
         return existsSync(p) ? readFileSync(p, "utf8") : null;
       };
-      const stat = statSync(wav);
+      const audio = recordingAudioState(dir, input.stem);
+      // An older echo-cancelled copy plays instead of the capture when present.
       const cleanFile = `${input.stem}.clean.wav`;
-      const cleanPath = join(dir, cleanFile);
-      const audioFile = existsSync(cleanPath) ? cleanFile : `${input.stem}.wav`;
-      const audioStat = statSync(join(dir, audioFile));
+      const playable = audio.audio && existsSync(join(dir, cleanFile)) ? join(dir, cleanFile) : audio.audio?.path ?? null;
+      const audioFile = playable ? basename(playable) : null;
+      const audioMtimeMs = playable ? statSync(playable).mtimeMs : null;
       let recordedAt: string | null = null;
       const tm = input.stem.match(/_(\d{8})_(\d{6})$/);
       if (tm) recordedAt = isoFromStem(tm[1]!, tm[2]!);
-      const mm = `${input.stem}.wav`.match(REC_FILE_RE);
+      const mm = input.stem.match(REC_STEM_RE);
       const derivedTitle = mm ? mm[1]! : null;
       const title = resolveTitle(dir, input.stem, derivedTitle);
       const tags = readTagsSidecar(join(dir, `${input.stem}.tags.json`));
-      const currentStatus = recordingStatus(input.stem, wav, ctx.host);
+      const currentStatus = recordingStatus(dir, input.stem, audio.audio, ctx.host);
       const agentTask = currentAgentTask(input.stem, ctx.host, dir);
       const notionDelivery = agentTask ? ctx.host?.getNotionDelivery(agentTask.id) ?? null : null;
       const transcript = read(".transcript.txt");
@@ -647,10 +640,16 @@ export const recordingsRouter = router({
       const transcriptSource = transcriptRecord?.provenance.transcriptSource === "realtime"
         ? "realtime" as const
         : transcriptRecord?.provenance.transcriptSource === "full" ? "full" as const : null;
-      const liveNotes = readSavedLiveNotes(wav);
+      const liveNotes = readSavedLiveNotes(audio.audio?.path ?? recordingAudioPath(dir, input.stem, "wav"));
       return {
         stem: input.stem, title, tags, recordedAt,
-        wavPath: wav, audioFile, audioMtimeMs: audioStat.mtimeMs, sizeBytes: stat.size, mtimeMs: stat.mtimeMs,
+        audioPath: audio.audio?.path ?? null,
+        audioFormat: audio.audio?.format ?? null,
+        audioRemoved: audio.audio === null,
+        audioRemovedAt: audio.removed?.removedAt || null,
+        wavPath: audio.audio?.path ?? null,
+        audioFile, audioMtimeMs, sizeBytes: audio.sizeBytes, mtimeMs: audio.mtimeMs,
+        durationSeconds: audio.durationSeconds,
         transcript,
         transcriptSource,
         raw,
@@ -676,9 +675,7 @@ export const recordingsRouter = router({
     .input(z.object({ stem: z.string(), title: z.string().max(200) }))
     .mutation(({ ctx, input }) => {
       const dir = ctx.paths.moviesDir;
-      if (!existsSync(join(dir, `${input.stem}.wav`))) {
-        throw new TRPCError({ code: "NOT_FOUND", message: `recording not found: ${input.stem}` });
-      }
+      requireRecording(dir, input.stem);
       // Persist as a `<stem>.title` sidecar rather than renaming the WAV — the
       // filename is load-bearing (audio URLs, search index, agent-queue paths,
       // the YYYYMMDD_HHMMSS timestamp).
@@ -691,9 +688,7 @@ export const recordingsRouter = router({
     .input(z.object({ stem: z.string(), tags: z.array(z.string()).max(50) }))
     .mutation(({ ctx, input }) => {
       const dir = ctx.paths.moviesDir;
-      if (!existsSync(join(dir, `${input.stem}.wav`))) {
-        throw new TRPCError({ code: "NOT_FOUND", message: `recording not found: ${input.stem}` });
-      }
+      requireRecording(dir, input.stem);
       const saved = writeTagsSidecar(join(dir, `${input.stem}.tags.json`), input.tags);
       ctx.pubsub.publish("recordings-changed", { reason: "changed" });
       return { tags: saved };
@@ -812,7 +807,7 @@ export const recordingsRouter = router({
       const hiddenPrefix = `.${input.stem}.`;
       try {
         for (const f of readdirSync(dir)) {
-          if (f === `${input.stem}.wav` || f.startsWith(prefix) || f.startsWith(hiddenPrefix)) {
+          if (f.startsWith(prefix) || f.startsWith(hiddenPrefix)) {
             targets.add(join(dir, f));
           }
         }
@@ -841,10 +836,15 @@ export const recordingsRouter = router({
     .mutation(async ({ ctx, input }) => {
       return withManualActionLock(input.stem, "Transcription", async () => {
         const dir = ctx.paths.moviesDir;
-        const wavPath = join(dir, `${input.stem}.wav`);
-        if (!existsSync(wavPath)) throw new TRPCError({ code: "NOT_FOUND", message: "WAV file missing" });
+        const audio = isRecordingStem(input.stem) ? recordingAudioFile(dir, input.stem) : null;
+        if (!audio) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: readAudioRemoved(dir, input.stem) ? "This recording's audio was removed" : "Recording audio is missing",
+          });
+        }
         prepareManualAction(ctx.host, (taskId) => ctx.artifacts.cleanupWorkspace(taskId), input.stem);
-        const result = await ctx.recordingPipeline.transcribeOnDemand({ audioPath: wavPath });
+        const result = await ctx.recordingPipeline.transcribeOnDemand({ audioPath: audio.path });
         const transcript = `${result.transcript.trim()}\n`;
         writeTextAtomic(join(dir, `${input.stem}.transcript.txt`), transcript);
         writeTextAtomic(join(dir, `${input.stem}.raw.transcript.txt`), transcript);
@@ -869,7 +869,7 @@ export const recordingsRouter = router({
         if (input.promptId && !prompt) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "summary template not found" });
         }
-        const derivedTitle = `${input.stem}.wav`.match(REC_FILE_RE)?.[1] ?? input.stem;
+        const derivedTitle = input.stem.match(REC_STEM_RE)?.[1] ?? input.stem;
         const title = resolveTitle(dir, input.stem, derivedTitle) ?? input.stem;
         const baseInstructions = renderStandaloneSummaryInstructions(
           prompt?.content ?? STANDALONE_SUMMARY_INSTRUCTIONS,
@@ -880,7 +880,7 @@ export const recordingsRouter = router({
           .filter(Boolean)
           .join("\n\n");
         const result = ctx.recordingPipeline.enqueueSummaryRegeneration({
-          audioPath: join(dir, `${input.stem}.wav`),
+          audioPath: recordingAudioFile(dir, input.stem)?.path ?? recordingAudioPath(dir, input.stem, "wav"),
           title,
           instructions,
         });
@@ -900,15 +900,13 @@ export const recordingsRouter = router({
       if (!ctx.sharing) throw new Error("Sharing configuration is unavailable");
       assertRootRecordingStem(input.stem);
       const dir = ctx.paths.moviesDir;
-      const wavPath = join(dir, `${input.stem}.wav`);
       const summaryPath = join(dir, `${input.stem}.summary.md`);
-      if (!existsSync(wavPath)) {
-        throw new TRPCError({ code: "NOT_FOUND", message: `recording not found: ${input.stem}` });
-      }
+      requireRecording(dir, input.stem);
       if (!existsSync(summaryPath)) {
         throw new TRPCError({ code: "PRECONDITION_FAILED", message: "summary missing" });
       }
-      assertExistingRecordingPathInside(dir, wavPath);
+      const audio = recordingAudioFile(dir, input.stem);
+      if (audio) assertExistingRecordingPathInside(dir, audio.path);
       assertExistingRecordingPathInside(dir, summaryPath);
       if (!hasCurrentSummary(dir, input.stem)) {
         throw new TRPCError({

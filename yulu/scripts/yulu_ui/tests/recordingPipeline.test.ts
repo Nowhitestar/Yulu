@@ -85,6 +85,7 @@ describe("RecordingPipeline", () => {
     skipArtifactCommit?: boolean;
     legacyManualTask?: boolean;
     pollMs?: number;
+    onRecordingProcessed?: (stem: string) => void;
     glossaryRows?: Array<{ term: string; canonical: string; scope: "prompt" | "replace" | "both" }>;
     transcriptionProvider?: string;
     xaiText?: boolean;
@@ -405,6 +406,7 @@ describe("RecordingPipeline", () => {
       supportedAgentSummaryAdapter,
       gatewayFactory,
       pollMs: opts.pollMs ?? 60_000,
+      onRecordingProcessed: opts.onRecordingProcessed,
     });
     return {
       audioPath,
@@ -449,6 +451,75 @@ describe("RecordingPipeline", () => {
     ))).toBe(true);
     expect(existsSync(join(configDir, "agent-tasks", first.task.id))).toBe(false);
     expect(() => writeFileSync(join(moviesDir, "proof"), "ok")).not.toThrow();
+  });
+
+  describe("compressed recording audio (ADR-014)", () => {
+    function compress(audioPath: string): string {
+      const m4a = audioPath.replace(/\.wav$/, ".m4a");
+      writeFileSync(m4a, Buffer.alloc(2_048, 1));
+      rmSync(audioPath);
+      return m4a;
+    }
+
+    it("hands a recording to the audio archive once its task completes", async () => {
+      const processed = vi.fn();
+      const { audioPath } = setup({ supportedAgentAdapter: true, onRecordingProcessed: processed });
+      acceptSupportedAgentSummary();
+      const { task } = pipeline!.enqueueCompletion({ audioPath, title: "Demo" });
+      await vi.waitFor(() => expect(store!.getTask(task.id)?.state).toBe("completed"));
+      expect(processed).toHaveBeenCalledWith("Demo_20260711_120000");
+    });
+
+    it("treats a completion event for a WAV that was since compressed as the existing work", async () => {
+      const { audioPath, runArtifactWorkflow } = setup({ supportedAgentAdapter: true });
+      acceptSupportedAgentSummary();
+      const first = pipeline!.enqueueCompletion({ audioPath, title: "Demo" });
+      await vi.waitFor(() => expect(store!.getTask(first.task.id)?.state).toBe("completed"));
+      compress(audioPath);
+
+      const replay = pipeline!.enqueueCompletion({ audioPath, title: "Demo" });
+
+      expect(replay).toMatchObject({ created: false, task: { id: first.task.id } });
+      expect(runArtifactWorkflow).toHaveBeenCalledTimes(1);
+    });
+
+    it("still rejects a completion for a WAV that is simply missing", () => {
+      const { audioPath } = setup({ supportedAgentAdapter: true });
+      rmSync(audioPath);
+      expect(() => pipeline!.enqueueCompletion({ audioPath, title: "Demo" })).toThrow("recording WAV is missing");
+    });
+
+    it("regenerates a summary from the committed transcript after compression and after audio removal", async () => {
+      const { audioPath, moviesDir } = setup({ supportedAgentAdapter: true });
+      acceptSupportedAgentSummary();
+      const first = pipeline!.enqueueCompletion({ audioPath, title: "Demo" });
+      await vi.waitFor(() => expect(store!.getTask(first.task.id)?.state).toBe("completed"));
+      const m4a = compress(audioPath);
+
+      const compressed = pipeline!.enqueueSummaryRegeneration({ audioPath: m4a, instructions: "Summarize." });
+      expect(compressed.task.audioPath).toBe(realpathSync(m4a));
+      await vi.waitFor(() => expect(store!.getTask(compressed.task.id)?.state).toBe("completed"));
+
+      rmSync(m4a);
+      writeFileSync(join(moviesDir, "Demo_20260711_120000.audio-removed.json"), "{}\n");
+      const removed = pipeline!.enqueueSummaryRegeneration({ audioPath: m4a, instructions: "Summarize." });
+      await vi.waitFor(() => expect(store!.getTask(removed.task.id)?.state).toBe("completed"));
+      expect(readFileSync(join(moviesDir, "Demo_20260711_120000.transcript.txt"), "utf8").trim()).toBe("hello transcript");
+    });
+
+    it("refuses summary regeneration when a recording has neither audio nor a removal record", () => {
+      const { audioPath } = setup({ supportedAgentAdapter: true });
+      rmSync(audioPath);
+      expect(() => pipeline!.enqueueSummaryRegeneration({ audioPath, instructions: "Summarize." }))
+        .toThrow("recording audio is missing");
+    });
+
+    it("transcribes a compressed recording on demand", async () => {
+      const { audioPath, transcribe } = setup();
+      const m4a = compress(audioPath);
+      await expect(pipeline!.transcribeOnDemand({ audioPath: m4a })).resolves.toMatchObject({ transcript: "hello transcript" });
+      expect(transcribe).toHaveBeenCalledWith(realpathSync(m4a), expect.anything(), undefined);
+    });
   });
 
   describe("live transcript reuse", () => {

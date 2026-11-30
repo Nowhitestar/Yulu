@@ -83,3 +83,5 @@
 
 /* Where the transcript came from, said once and quietly. */
 .reader-provenance { margin: 18px 0 0; color: var(--fg-3); font-size: 12.5px; }
+/* A recording whose audio was removed keeps its text; say so where the player was. */
+.reader-audio-removed { display: flex; align-items: center; min-height: 44px; margin: 0; color: var(--fg-3); font-size: 12.5px; }

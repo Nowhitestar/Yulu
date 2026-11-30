@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync, existsSync, readFileSync, symlinkSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync, existsSync, readFileSync, readdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { recordingsRouter } from "../../src/routers/recordings.js";
@@ -908,6 +908,81 @@ describe("recordings router", () => {
     expect(ctx.artifacts.cleanupWorkspace).not.toHaveBeenCalled();
     expect(ctx.host.purgeRecordingTasks).not.toHaveBeenCalled();
     expect(existsSync(join(mvDir, `${stem}.wav`))).toBe(true);
+  });
+
+  describe("compressed and removed audio (ADR-014)", () => {
+    const stem = "TeamSync_20260102_090000";
+
+    it("lists and reads a compressed recording with its AAC file", async () => {
+      writeFileSync(join(mvDir, `${stem}.m4a`), Buffer.alloc(2_048, 1));
+      writeFileSync(join(mvDir, `${stem}.transcript.txt`), "hello\n");
+      const caller = createCaller(recordingsRouter, mkCtx({ moviesDir: mvDir }));
+
+      const [row] = await caller.list({});
+      expect(row).toMatchObject({
+        stem, title: "TeamSync", audioFormat: "m4a", audioRemoved: false,
+        audioPath: join(mvDir, `${stem}.m4a`), sizeBytes: 2_048, status: "idle",
+      });
+      const detail = await caller.get({ stem });
+      expect(detail).toMatchObject({ audioFile: `${stem}.m4a`, audioFormat: "m4a", audioRemoved: false, transcript: "hello\n" });
+    });
+
+    it("keeps a recording whose audio was removed, with its text and its place in the list", async () => {
+      writeFileSync(join(mvDir, `${stem}.audio-removed.json`), JSON.stringify({
+        removed_at: "2026-11-30T10:00:00.000Z", format: "m4a", bytes: 43_000_000, duration_seconds: 3_600, audio_mtime_ms: 1_767_000_000_000,
+      }));
+      writeFileSync(join(mvDir, `${stem}.transcript.txt`), "hello\n");
+      writeFileSync(join(mvDir, `${stem}.summary.md`), "# Summary\n");
+      const ctx = mkCtx({ moviesDir: mvDir });
+      const caller = createCaller(recordingsRouter, ctx);
+
+      const [row] = await caller.list({});
+      expect(row).toMatchObject({
+        stem, audioPath: null, wavPath: null, audioRemoved: true, sizeBytes: 0,
+        durationSeconds: 3_600, mtimeMs: 1_767_000_000_000, hasTranscript: true, status: "idle",
+      });
+      expect(await caller.get({ stem })).toMatchObject({
+        audioFile: null, audioRemoved: true, audioRemovedAt: "2026-11-30T10:00:00.000Z", summary: "# Summary\n",
+      });
+      await expect(caller.rename({ stem, title: "Renamed" })).resolves.toEqual({ title: "Renamed" });
+      await expect(caller.transcribe({ stem })).rejects.toThrow("This recording's audio was removed");
+      expect(ctx.recordingPipeline.transcribeOnDemand).not.toHaveBeenCalled();
+
+      await caller.summarize({ stem });
+      expect(ctx.recordingPipeline.enqueueSummaryRegeneration).toHaveBeenCalledWith(expect.objectContaining({
+        audioPath: join(mvDir, `${stem}.wav`),
+      }));
+    });
+
+    it("re-transcribes and summarizes a compressed recording from its AAC file", async () => {
+      writeFileSync(join(mvDir, `${stem}.m4a`), Buffer.alloc(2_048, 1));
+      writeFileSync(join(mvDir, `${stem}.transcript.txt`), "hello\n");
+      const ctx = mkCtx({ moviesDir: mvDir });
+      const caller = createCaller(recordingsRouter, ctx);
+
+      await caller.transcribe({ stem });
+      expect(ctx.recordingPipeline.transcribeOnDemand).toHaveBeenCalledWith({ audioPath: join(mvDir, `${stem}.m4a`) });
+      await caller.summarize({ stem });
+      expect(ctx.recordingPipeline.enqueueSummaryRegeneration).toHaveBeenCalledWith(expect.objectContaining({
+        audioPath: join(mvDir, `${stem}.m4a`),
+      }));
+    });
+
+    it("deletes a compressed recording with its removal record and sidecars", async () => {
+      for (const suffix of [".m4a", ".audio-removed.json", ".transcript.txt", ".notes.md"]) {
+        writeFileSync(join(mvDir, `${stem}${suffix}`), "x");
+      }
+      writeFileSync(join(mvDir, "Other_20260103_090000.m4a"), "keep");
+      await createCaller(recordingsRouter, mkCtx({ moviesDir: mvDir })).delete({ stem });
+      expect(readdirSync(mvDir)).toEqual(["Other_20260103_090000.m4a"]);
+    });
+
+    it("reports a recording without any audio or removal record as not found", async () => {
+      writeFileSync(join(mvDir, `${stem}.transcript.txt`), "orphan\n");
+      const caller = createCaller(recordingsRouter, mkCtx({ moviesDir: mvDir }));
+      expect(await caller.list({})).toEqual([]);
+      await expect(caller.get({ stem })).rejects.toThrow(`recording not found: ${stem}`);
+    });
   });
 
 });

@@ -136,6 +136,24 @@
 
 /* Diagnostics and storage (inside disclosures) */
 .storage-section { margin: 16px 0 6px; color: var(--fg-3); font-size: 12px; }
+/* Recording audio: one block per cleanup action, each confirmed in place. */
+.storage-usage-value { color: var(--fg-2); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.storage-card { margin: 12px 0; padding: 13px 15px; border-radius: var(--r-md); background: var(--fill); }
+.storage-card-title { font-size: 13px; font-weight: 600; }
+.storage-card-sub { margin: 2px 0 0; color: var(--fg-2); font-size: 12px; line-height: 1.55; }
+.storage-card-meta { color: var(--fg-2); font-size: 12px; }
+.storage-card .local-caption-progress { margin-top: 8px; }
+.storage-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 10px; }
+.storage-days { display: inline-flex; align-items: center; gap: 6px; color: var(--fg-2); font-size: 12.5px; }
+.storage-days input { width: 64px; min-height: 26px; padding: 0 6px; border: 1px solid var(--line-2); border-radius: var(--r-md); background: var(--bg); color: var(--fg); font: inherit; font-variant-numeric: tabular-nums; }
+.storage-confirm { margin-top: 12px; padding: 10px 12px; border-radius: var(--r-md); background: var(--red-soft); font-size: 12.5px; line-height: 1.55; }
+.storage-confirm p { margin: 0; }
+.storage-confirm .storage-card-actions { margin-top: 8px; }
+.settings-action.danger { border-color: transparent; background: var(--red); color: #fff; }
+.settings-action.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--red) 88%, #000); }
+.storage-notice { margin: 8px 0 0; color: var(--fg-2); font-size: 12.5px; }
+.storage-notice.is-error { color: var(--red); }
+.storage-notice span { display: block; }
 .cap-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; }
 .cap-error { padding: 12px 0; color: var(--fg-2); font-size: 12.5px; }
 .cap-path { min-width: 0; overflow: hidden; color: var(--fg-2); font-family: var(--font-mono); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }

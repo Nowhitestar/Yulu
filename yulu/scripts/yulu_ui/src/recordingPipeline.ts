@@ -1,7 +1,7 @@
 import { readSavedLiveNotes, withAttendeeNotes } from "./liveNotes.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
-import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ConfigManager, YuluConfig } from "./config.js";
 import { resolveHermesAgentRuntime } from "./agentRuntime.js";
 import {
@@ -58,6 +58,13 @@ import {
 } from "./summaryProviderReadiness.js";
 import { CodexRunError } from "./codexAgentAdapter.js";
 import { ClaudeCodeRunError } from "./claudeCodeAdapter.js";
+import {
+  audioRemovedMarkerPath,
+  currentRecordingAudioPath,
+  RECORDING_AUDIO_RE,
+  recordingAudioFile,
+  recordingAudioPath,
+} from "./recordingAudio.js";
 
 const REC_FILE_RE = /^(.+?)_(\d{8})_(\d{6})\.wav$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -158,6 +165,8 @@ export interface RecordingPipelineOptions {
   supportedAgentSummaryAdapter?: SupportedAgentSummaryAdapter;
   gatewayFactory?: (config: YuluConfig) => RecordingAgentGateway;
   pollMs?: number;
+  /** A recording's task completed; its audio may now be compressed (ADR-014). */
+  onRecordingProcessed?: (stem: string) => void;
 }
 
 interface PreparedRecordingTask {
@@ -199,6 +208,8 @@ export class RecordingPipeline {
     if (input.activationAttemptId !== undefined && !UUID_RE.test(input.activationAttemptId)) {
       throw new InvalidRecordingCompletionError("Activation Attempt id must be a UUID");
     }
+    const compressed = input.activationAttemptId === undefined ? this.compressedRecordingTask(input.audioPath) : null;
+    if (compressed) return { task: compressed, created: false };
     return this.persist(
       this.prepare(input),
       input.activationAttemptId ? `activation-attempt:${input.activationAttemptId}` : null,
@@ -210,7 +221,7 @@ export class RecordingPipeline {
     if (!pipelineConfig(config).enabled) {
       throw new RecordingPipelinePolicyDisabledError("Agent recording pipeline is disabled by policy");
     }
-    const recording = this.resolveRecording(input.audioPath);
+    const recording = this.resolveRecording(input.audioPath, "any");
     const instructions = input.instructions.trim();
     if (!instructions) throw new InvalidRecordingCompletionError("summary instructions are empty");
     const summary = this.summaryIdentity(config);
@@ -304,7 +315,42 @@ export class RecordingPipeline {
     };
   }
 
-  private resolveRecording(input: string): { audioPath: string; stem: string; title: string } {
+  /**
+   * A completion event for a WAV that was since compressed (ADR-014) repeats
+   * the recording's existing work; it never starts new work.
+   */
+  private compressedRecordingTask(input: string): AgentTask | null {
+    const requested = resolve(input);
+    const match = REC_FILE_RE.exec(basename(requested));
+    if (!match) return null;
+    try {
+      statSync(requested);
+      return null;
+    } catch { /* the WAV is gone; look for its compressed audio */ }
+    let dir: string;
+    let moviesRoot: string;
+    try {
+      dir = realpathSync(dirname(requested));
+      moviesRoot = realpathSync(this.options.paths.moviesDir);
+    } catch {
+      return null;
+    }
+    if (dir !== moviesRoot) return null;
+    const stem = basename(requested).slice(0, -4);
+    if (recordingAudioFile(dir, stem)?.format !== "m4a") return null;
+    return this.options.store.latestForRecording(stem);
+  }
+
+  /**
+   * `captured` is a completion: the capture's own WAV. `any` also takes the
+   * recording's compressed audio, or its nominal path once its audio was
+   * removed, for work that reads only the committed transcript.
+   */
+  private resolveRecording(
+    input: string,
+    accept: "captured" | "any" = "captured",
+  ): { audioPath: string; stem: string; title: string } {
+    if (accept === "any") return this.resolveAnyRecording(input);
     let audioPath: string;
     let moviesRoot: string;
     try {
@@ -326,6 +372,38 @@ export class RecordingPipeline {
       stem: name.slice(0, -4),
       title: match[1]!.replaceAll("_", " "),
     };
+  }
+
+  private resolveAnyRecording(input: string): { audioPath: string; stem: string; title: string } {
+    const requested = resolve(input);
+    const match = RECORDING_AUDIO_RE.exec(basename(requested));
+    if (!match) throw new InvalidRecordingCompletionError("recording filename does not match the Yulu recording contract");
+    const stem = basename(requested).slice(0, -4);
+    let dir: string;
+    let moviesRoot: string;
+    try {
+      dir = realpathSync(dirname(requested));
+      moviesRoot = realpathSync(this.options.paths.moviesDir);
+    } catch {
+      throw new InvalidRecordingCompletionError("recording audio is missing");
+    }
+    if (dir !== moviesRoot && !isInside(moviesRoot, dir)) {
+      throw new InvalidRecordingCompletionError("recording path is outside the configured recordings directory");
+    }
+    const audio = recordingAudioFile(dir, stem);
+    let audioPath: string;
+    if (audio) {
+      audioPath = realpathSync(audio.path);
+      if (!isInside(moviesRoot, audioPath)) {
+        throw new InvalidRecordingCompletionError("recording path is outside the configured recordings directory");
+      }
+      if (statSync(audioPath).size < 44) throw new InvalidRecordingCompletionError("recording audio is incomplete");
+    } else {
+      try { statSync(audioRemovedMarkerPath(dir, stem)); }
+      catch { throw new InvalidRecordingCompletionError("recording audio is missing"); }
+      audioPath = recordingAudioPath(dir, stem, match[4] === "m4a" ? "m4a" : "wav");
+    }
+    return { audioPath, stem, title: match[1]!.replaceAll("_", " ") };
   }
 
   private summaryIdentity(config: YuluConfig): {
@@ -639,7 +717,7 @@ export class RecordingPipeline {
   private resolveOnDemandAudioPath(input: string): string {
     const requested = input.trim();
     if (!requested || !isAbsolute(requested)) {
-      throw new InvalidTranscriptionInputError("audioPath must be an absolute WAV path");
+      throw new InvalidTranscriptionInputError("audioPath must be an absolute WAV or .m4a path");
     }
     const dictationDir = join(this.options.paths.moviesDir, "Dictation");
     mkdirSync(dictationDir, { recursive: true, mode: 0o700 });
@@ -653,8 +731,8 @@ export class RecordingPipeline {
     if (!allowedRoots.some((root) => isInside(root, audioPath))) {
       throw new InvalidTranscriptionInputError("audioPath is outside Yulu recordings and dictation directories");
     }
-    if (extname(audioPath).toLowerCase() !== ".wav") {
-      throw new InvalidTranscriptionInputError("audioPath must reference a WAV file");
+    if (![".wav", ".m4a"].includes(extname(audioPath).toLowerCase())) {
+      throw new InvalidTranscriptionInputError("audioPath must reference a WAV or .m4a recording");
     }
     const stat = statSync(audioPath);
     if (!stat.isFile() || stat.size < 44) {
@@ -709,14 +787,17 @@ export class RecordingPipeline {
         // The live transcript written during the recording is the transcript
         // when it covers the whole recording with the same engine; otherwise
         // the same selected engine transcribes the WAV once, as before.
-        const live = readReusableRealtimeTranscript(task.audioPath, {
+        // A task keeps the WAV path it was created with; read the recording's
+        // current audio, which is the same recording once compressed.
+        const audioPath = currentRecordingAudioPath(task.audioPath) ?? task.audioPath;
+        const live = readReusableRealtimeTranscript(audioPath, {
           language: task.transcriptionLanguage,
           provider: this.options.transcription.provider,
         });
         const rawTranscription: TranscriptionResult = live.transcript !== null
           ? { transcript: live.transcript, provider: live.provider, chunks: live.chunks, language: task.transcriptionLanguage }
           : await this.options.transcription.transcribeFile(
-            task.audioPath,
+            audioPath,
             task.transcriptionLanguage,
             glossary,
           );
@@ -961,6 +1042,8 @@ export class RecordingPipeline {
       this.publish(task, "done");
       this.resumeDispatchNow();
       this.options.pubsub.publish("recordings-changed", { reason: "changed" });
+      try { this.options.onRecordingProcessed?.(task.recordingStem); }
+      catch { /* the task is complete; compression is best effort */ }
       return true;
     } catch (error) {
       const current = this.options.store.getTask(task.id);
