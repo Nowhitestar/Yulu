@@ -4,16 +4,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Yulu</title>
         <item>
-            <title>0.33.0</title>
-            <pubDate>Mon, 30 Nov 2026 08:46:35 +0000</pubDate>
-            <sparkle:version>1764</sparkle:version>
-            <sparkle:shortVersionString>0.33.0</sparkle:shortVersionString>
+            <title>0.34.0</title>
+            <pubDate>Mon, 30 Nov 2026 10:28:17 +0000</pubDate>
+            <sparkle:version>1768</sparkle:version>
+            <sparkle:shortVersionString>0.34.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/Nowhitestar/Yulu/releases/download/v0.33.0/yulu-macos-arm64-v0.33.0.dmg" length="77863857" type="application/octet-stream" sparkle:edSignature="cWxXytbNZXZDW5Eg96itBMrGmbC0pU9wsbs4SyN495rgGDBgoXjAazvBiX2aMtUwhK2Rc00PcW0W06iP/IpYAg=="></enclosure>
+            <enclosure url="https://github.com/Nowhitestar/Yulu/releases/download/v0.34.0/yulu-macos-arm64-v0.34.0.dmg" length="77941866" type="application/octet-stream" sparkle:edSignature="K1DOyr/uezYQtTPNM9WqKeE9WtVHyQiBlGOtGXK54uT8KFawS4AGV9h42DCE9bJLoXytzFeYe3C5DkKCqrZ8DA=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: ZwLYOnoqvtCDCr1r3Iss5bybFsbX6KtTdDTCJ3oAw9GmVx+8gMd58fj43ltgmd5mK1TvS+OSodrxc7DtILcdDQ==
+edSignature: KlCS3KM//LbDuCXuWk3UzfAvc8Zz4kgEqXjvN9WAwu0aPj2wWU959erPgyWaaDuv+tcERhysLFZwzsMAyNTKAw==
 length: 1134
 -->
