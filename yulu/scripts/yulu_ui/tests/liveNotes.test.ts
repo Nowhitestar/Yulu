@@ -257,6 +257,22 @@ describe("live notes disclosure", () => {
   });
 });
 
+describe("live notes diagrams", () => {
+  it("asks for small top-to-bottom diagrams that fit the narrow panel", async () => {
+    const s = setup();
+    s.service.started({ audioPath: s.audioPath, stem: "Review_20261119_093000", title: "Review" });
+    s.service.transcript({ audioPath: s.audioPath, stableText: "We switch to incremental push. Agent Key rolls it out." });
+    await settle(s.service);
+    const { system } = sent(s.request);
+    expect(system).toContain("flowchart TD");
+    expect(system).toContain("never LR");
+    expect(system).toContain("at most 10 nodes");
+    expect(system).toContain("at most 4 participants");
+    expect(system).toContain("one small diagram per topic");
+    s.service.close();
+  });
+});
+
 describe("live notes through the real xAI text client", () => {
   // The service tests above replace the client; this one keeps the real
   // request contract (timeouts, model check, completed status) in the loop so

@@ -1,5 +1,40 @@
 /* A diagram sits in the reading column like a figure: no frame of its own. */
-.mermaid-diagram { margin: 14px 0; overflow-x: auto; }
-.mermaid-diagram svg { display: block; max-width: 100%; height: auto; }
+.mermaid-diagram { position: relative; margin: 14px 0; }
+.mermaid-diagram-frame { overflow-x: auto; overflow-y: hidden; border-radius: var(--r-md); cursor: zoom-in; outline: none; }
+.mermaid-diagram-frame:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
+.mermaid-diagram-canvas svg { display: block; height: auto; }
+/* A diagram too wide to read at the column's width scrolls; the hidden side fades. */
+.mermaid-diagram--fade-end .mermaid-diagram-frame { mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); }
+.mermaid-diagram--fade-start .mermaid-diagram-frame { mask-image: linear-gradient(to left, #000 calc(100% - 28px), transparent); }
+.mermaid-diagram--fade-start.mermaid-diagram--fade-end .mermaid-diagram-frame {
+  mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+}
+.mermaid-diagram-expand {
+  position: absolute; top: 6px; right: 6px; display: grid; place-items: center; width: 24px; height: 24px;
+  border-radius: 6px; background: var(--bg); color: var(--fg-2); box-shadow: 0 0 0 1px var(--line);
+  opacity: 0; transition: opacity 120ms ease-out; pointer-events: none;
+}
+.mermaid-diagram:hover .mermaid-diagram-expand,
+.mermaid-diagram--wide .mermaid-diagram-expand,
+.mermaid-diagram-frame:focus-visible + .mermaid-diagram-expand { opacity: 1; }
 .mermaid-diagram--loading { min-height: 120px; border-radius: var(--r-md); background: var(--fill); }
 .mermaid-source { margin: 14px 0; padding: 12px 14px; border-radius: var(--r-md); background: var(--fill); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* The diagram at full size over the notes. */
+.diagram-viewer {
+  position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column;
+  background: var(--bg); color: var(--fg); outline: none;
+}
+.diagram-viewer-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; cursor: grab; touch-action: none; user-select: none; }
+.diagram-viewer-stage.is-panning { cursor: grabbing; }
+.diagram-viewer-canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.diagram-viewer-canvas svg { display: block; width: 100%; height: 100%; max-width: none; }
+.diagram-viewer-close { position: absolute; top: 10px; right: 10px; background: var(--bg); box-shadow: 0 0 0 1px var(--line); }
+.diagram-viewer-bar {
+  display: flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 12px;
+  border-top: 1px solid var(--line); background: var(--bg);
+}
+.diagram-viewer-scale { min-width: 52px; height: 28px; border-radius: var(--r-pill); color: var(--fg-2); font-family: var(--font-mono); font-size: 12.5px; }
+.diagram-viewer-scale:hover { background: var(--fill); }
+.diagram-viewer-fit { margin-left: 6px; }
+@media (prefers-reduced-motion: reduce) { .mermaid-diagram-expand { transition: none; } }

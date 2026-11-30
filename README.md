@@ -30,11 +30,10 @@ you are using. No Yulu account or virtual audio device required.
   with a global shortcut. Optional xAI cleanup has three editing levels and
   separate punctuation styles; the original text stays available.
 
-[What's new in v0.32.2](docs/release-notes/v0.32.2.md):
-live notes work again — every update had been failing before reaching xAI.
-The menu bar menu lists your next meetings with join and record, the menu bar
-shows the next meeting shortly before it starts, and **Open at login** keeps
-Yulu waiting there after you log in.
+[What's new in v0.33.0](docs/release-notes/v0.33.0.md):
+live notes diagrams stay readable — small top-to-bottom drawings that never
+shrink below readable text, and a click opens any diagram full size with zoom
+and pan. Drag the live notes panel's edges to size it; it remembers.
 
 ## Features
 
