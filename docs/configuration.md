@@ -22,7 +22,8 @@ conversation (ADR-010); ask about meetings in your own Agent through Yulu MCP.
     "mic_device": "",
     "silence_threshold": 0.01,
     "silence_duration_sec": 300,
-    "half_duplex": true
+    "half_duplex": true,
+    "archive_format": "aac"
   },
   "transcription": {
     "engine": "local",
@@ -107,6 +108,7 @@ runtime keys are archived and removed on Host startup.
 | `silence_threshold` | `0.01` | System-audio silence threshold used by capture behavior. |
 | `silence_duration_sec` | `300` | Auto-stop threshold for prolonged silence. |
 | `half_duplex` | `true` | Prefer system audio while others speak and microphone during system silence. |
+| `archive_format` | `"aac"` | How a recording is kept once its transcript and summary are done: `"aac"` compresses it to `<stem>.m4a` (about 43 MB an hour); `"wav"` keeps the captured WAV (about 690 MB an hour). Capture is always WAV. |
 
 `mic_device`, `output_dir`, `silence_threshold`, and `silence_duration_sec` are
 read when the next recording starts and do not require an audio-daemon restart.
@@ -115,6 +117,38 @@ an empty `mic_device` keeps the current macOS default input.
 
 Native permission state is not configuration. `Yulu.app` must be allowed under
 Microphone and Screen & System Audio Recording in macOS Settings.
+
+### Recording audio storage
+
+Yulu always records 48 kHz stereo WAV: the left channel is the microphone, the
+right channel is system audio. With `archive_format: "aac"` (the default), the
+Host converts a recording to AAC at about 96 kbps once its task completes
+(ADR-014). It uses the macOS `afconvert` encoder, checks the result with
+`afinfo` (AAC, two channels, the same length), keeps the recording's file time,
+and only then removes the WAV. If a conversion fails or the Host stops part
+way, the WAV stays and the next start finishes or retries it. Both channels are
+kept, so playback and transcribing again work as before; the `local` engine
+decodes an AAC file to a temporary WAV first.
+
+A recording is identified by its stem. Its audio is `<stem>.wav` until it is
+compressed, then `<stem>.m4a`. After a manual cleanup only
+`<stem>.audio-removed.json` remains, next to the transcript, summary and notes.
+
+**Settings → Recording & summaries → Storage** shows what recordings and
+dictation clips take and offers three actions, each started by you:
+
+- **Compress earlier recordings** converts every WAV recording that is not in
+  use, one at a time in the background, with progress and **Stop**.
+- **Remove audio of older recordings** deletes the audio of recordings older
+  than the number of days you choose, after a confirmation that names how many
+  and how much. Transcripts, summaries and notes stay; recordings without a
+  transcript keep their audio.
+- **Delete dictation audio** deletes the clips saved in
+  `<recordings root>/Dictation/`. What you dictated stays in the dictation
+  history.
+
+Yulu never removes audio on its own. Nothing is converted or removed while a
+task, a manual action or the capture still uses the recording.
 
 ## `agent_pipeline`
 

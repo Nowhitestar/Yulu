@@ -69,7 +69,7 @@ export function yuluMcpServer(ctx: AppContext): McpServer {
     contents: [{ uri, mimeType, text: mimeType === "application/json" ? JSON.stringify(value, null, 2) : String(value ?? "") }],
   });
   const safeRecording = (value: Record<string, unknown>) => {
-    const { wavPath: _wavPath, ...rest } = value;
+    const { wavPath: _wavPath, audioPath: _audioPath, ...rest } = value;
     return rest;
   };
 

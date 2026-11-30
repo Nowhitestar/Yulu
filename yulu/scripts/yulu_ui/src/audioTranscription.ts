@@ -1,4 +1,6 @@
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ConfigManager } from "./config.js";
 import { AgentUnavailableError } from "./agentGateway.js";
 import type { GlossaryContract } from "./glossaryContract.js";
@@ -20,6 +22,8 @@ import {
 import { XaiAudioClient } from "./xaiAudio.js";
 import { XAI_TRANSCRIPTION_DISCLOSURE_VERSION } from "./transcriptionConsent.js";
 import { SourceSeparatedResampler } from "./pcmResampler.js";
+import { recordingSidecarPath } from "./recordingAudio.js";
+import { MacAudioCodec, type AudioCodec } from "./audioCodec.js";
 
 export type AudioTranscriptionEngine = "local" | "xai";
 
@@ -37,8 +41,8 @@ function selectedEngine(config: ConfigManager): AudioTranscriptionEngine {
 function trustedRealtimeTranscript(
   audioPath: string,
 ): Pick<TranscriptionResult, "transcript" | "provider" | "chunks"> | null {
-  const transcriptPath = audioPath.replace(/\.wav$/i, ".realtime.transcript.txt");
-  const coveragePath = audioPath.replace(/\.wav$/i, ".realtime.coverage.json");
+  const transcriptPath = recordingSidecarPath(audioPath, ".realtime.transcript.txt");
+  const coveragePath = recordingSidecarPath(audioPath, ".realtime.coverage.json");
   if (!existsSync(transcriptPath) || !existsSync(coveragePath)) return null;
   try {
     const coverage = JSON.parse(readFileSync(coveragePath, "utf8")) as {
@@ -97,6 +101,7 @@ export class AudioTranscriptionService implements StreamingCaptionEngine {
     private readonly xai: XaiAudioClient,
     private readonly hasXaiTranscriptionConsent: () => boolean,
     private readonly glossary?: () => GlossaryContract,
+    private readonly codec: Pick<AudioCodec, "decodeToWav"> = new MacAudioCodec(),
   ) {}
 
   get provider(): string {
@@ -190,7 +195,17 @@ export class AudioTranscriptionService implements StreamingCaptionEngine {
     }
     const status = this.local.status();
     if (!status.ready) throw new AgentUnavailableError(status.error || "本地转写模型尚未安装");
-    return await this.transcribeLocalFile(audioPath, language);
+    if (!/\.m4a$/i.test(audioPath)) return await this.transcribeLocalFile(audioPath, language);
+    // A compressed recording (ADR-014) is decoded to a private temporary WAV,
+    // keeping both channels so the attendee and the other side stay apart.
+    const tempDir = mkdtempSync(join(tmpdir(), "yulu-local-stt-"));
+    try {
+      const wavPath = join(tempDir, "recording.wav");
+      await this.codec.decodeToWav(audioPath, wavPath);
+      return await this.transcribeLocalFile(wavPath, language);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   }
 
   async testXai() {

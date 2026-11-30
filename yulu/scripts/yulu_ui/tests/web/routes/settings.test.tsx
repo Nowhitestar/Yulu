@@ -163,6 +163,20 @@ vi.mock("../../../web/src/trpc.js", () => {
           isPending: false,
         }) },
       },
+      storage: {
+        usage: { useQuery: () => ({ data: {
+          archiveFormat: "aac",
+          recordings: { count: 3, wav: { count: 2, bytes: 1_382_400_000 }, m4a: { count: 1, bytes: 43_200_000 }, audioRemoved: 0 },
+          compressible: { count: 2, bytes: 1_382_400_000, estimatedBytes: 86_400_000 },
+          dictation: { count: 4, bytes: 2_000_000 },
+          job: { state: "idle", total: 0, done: 0, failed: 0, skipped: 0, savedBytes: 0, current: null, startedAt: null, finishedAt: null, lastError: null },
+        }, isPending: false, refetch: async () => ({}) }) },
+        removalPlan: { useQuery: () => ({ data: { olderThanDays: 180, count: 0, bytes: 0, kept: { noTranscript: 0, inUse: 0 } }, isPending: false, refetch: async () => ({}) }) },
+        compress: { useMutation: noopMutation },
+        cancelCompression: { useMutation: noopMutation },
+        removeAudio: { useMutation: noopMutation },
+        deleteDictationAudio: { useMutation: noopMutation },
+      },
       system: {
         audioDevices: { useQuery: () => ({ data: {
           input: [

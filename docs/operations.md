@@ -264,6 +264,28 @@ Successful xAI artifacts record the exact provider/model and storage-disabled
 contract without persisting instructions, transcript content, or credentials in
 provenance.
 
+### Compressed recording audio
+
+With `audio.archive_format: "aac"` (the default), a completed recording's
+`<stem>.wav` is replaced by `<stem>.m4a` shortly after the task completes
+(ADR-014). `ui.log` records each conversion as
+`[audio-archive] compressed <stem>: <before> → <after> bytes`, and a failure as
+`[audio-archive] could not compress <stem>: …`; after a failure the WAV stays.
+A recording whose WAV was written in the last two minutes, that a task or manual
+action is using, or that is the onboarding recording awaiting its evidence is
+left alone and tried again later.
+
+To check a converted file without changing anything:
+
+```bash
+afinfo ~/Movies/Yulu/<stem>.m4a
+```
+
+It should report `2 ch, 48000 Hz, aac` and the recording's length. Earlier
+recordings stay WAV until **Settings → Recording & summaries → Storage →
+Compress earlier recordings**; audio is removed only from the same page, after
+a confirmation.
+
 ## Live notes panel
 
 Starting a meeting recording opens the live notes panel: a tall glass card on the
@@ -617,7 +639,8 @@ that macOS granted access or that a recording contains sound.
 | `~/.config/yulu/` | Legacy read-only migration input, not active state |
 | macOS Keychain service `com.yulu.xai-oauth` | Yulu-owned Grok-compatible xAI OAuth grant; never print or export |
 | macOS Keychain service `com.yulu.provider-secret`, account `direct.xai` | Explicitly saved xAI API key; never print, export, or place in config/SQLite/logs/argv |
-| `~/Movies/Yulu/` | Recording content and committed sidecars |
+| `~/Movies/Yulu/` | Recording content (`<stem>.wav`, or `<stem>.m4a` once compressed) and committed sidecars |
+| `~/Movies/Yulu/Dictation/` | Saved dictation clips; **Settings → Storage** can delete them |
 
 Use `yulu where` to confirm the effective installation and recording paths.
 

@@ -83,6 +83,7 @@ const baseData = {
   stem: "TeamSync_20260102_090000", type: "meeting" as const, title: "TeamSync",
   tags: [] as string[], mtimeMs: 1, transcript: "t", summary: "s",
   status: "idle", wavPath: "/tmp/TeamSync_20260102_090000.wav",
+  audioPath: "/tmp/TeamSync_20260102_090000.wav", audioFormat: "wav", audioRemoved: false,
 };
 
 function renderAt(stem: string, lang?: "zh" | "en", search = "") {
@@ -402,7 +403,7 @@ describe("RecordingReader", () => {
 
   it("only disables re-transcription when the WAV is missing", () => {
     getMock.mockReturnValue({
-      data: { ...baseData, wavPath: null },
+      data: { ...baseData, wavPath: null, audioPath: null },
       isPending: false,
     });
     renderAt(baseData.stem);
@@ -411,6 +412,20 @@ describe("RecordingReader", () => {
     expect(screen.getByRole("button", { name: /重新转写/i })).toBeDisabled();
     expect(screen.getByRole("button", { name: /重新生成摘要/i })).toBeEnabled();
     expect(screen.getByRole("button", { name: /分享摘要/i })).toBeEnabled();
+  });
+
+  it("says when a recording's audio was removed and keeps its text actions", () => {
+    getMock.mockReturnValue({
+      data: { ...baseData, wavPath: null, audioPath: null, audioFile: null, audioRemoved: true },
+      isPending: false,
+    });
+    renderAt(baseData.stem);
+
+    expect(screen.getByRole("note")).toHaveTextContent("这段录音的音频已删除以节省空间，文字记录、总结和笔记都保留着。");
+    expect(screen.queryByTestId("audio")).toBeNull();
+    openMore();
+    expect(screen.getByRole("button", { name: /重新转写/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /重新生成摘要/i })).toBeEnabled();
   });
 
   it("offers explicit confirm and abandon actions instead of retrying an uncertain Notion write", () => {

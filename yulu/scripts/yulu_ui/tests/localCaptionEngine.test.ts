@@ -100,7 +100,9 @@ describe("local caption runtime discovery", () => {
   });
 });
 
-describe("SherpaCaptionEngine", () => {
+// These tests start a real python3 worker. A cold interpreter start on a CI
+// runner can take several seconds, more than the 5 s default leaves.
+describe("SherpaCaptionEngine", { timeout: 30_000 }, () => {
   it("keeps one worker alive across warm, feed, finish, and shutdown", async () => {
     const root = tempRoot("yulu-local-caption-ipc-");
     const workerPath = join(root, "fake_worker.py");

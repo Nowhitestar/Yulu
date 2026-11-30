@@ -123,9 +123,12 @@ yulu record stop
 
 录音内容默认位于 `~/Movies/Yulu/`，同一 stem 常见产物是：
 
-- `<stem>.wav`
+- `<stem>.wav`：录音时的原始音频；处理完成后通常压缩为 `<stem>.m4a`（AAC）
+- `<stem>.audio-removed.json`：用户手动删除了音频，文字仍保留
 - `<stem>.transcript.txt`
 - `<stem>.summary.md`
+
+以 stem 识别一次会议，不要假定音频一定是 `.wav`，也不要自行删除或转换音频文件。
 
 ### 重跑录音处理
 

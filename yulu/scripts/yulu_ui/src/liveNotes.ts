@@ -5,6 +5,7 @@ import type { GlossaryContract } from "./glossaryContract.js";
 import { applyGlossaryContract } from "./glossaryContract.js";
 import type { HostStore } from "./hostStore.js";
 import type { PubSub, AppChannels } from "./pubsub.js";
+import { recordingSidecarPath } from "./recordingAudio.js";
 import type { XaiCredentialSource } from "./xaiCredentials.js";
 import { LIVE_NOTES_TEXT_TIMEOUT_MS, type XaiTextClient } from "./xaiText.js";
 import {
@@ -58,11 +59,11 @@ export type LiveNotesAvailability =
   | { available: false; reason: LiveNotesUnavailableReason };
 
 export function liveNotesPath(audioPath: string): string {
-  return audioPath.replace(/\.wav$/i, ".notes.md");
+  return recordingSidecarPath(audioPath, ".notes.md");
 }
 
 export function myNotesPath(audioPath: string): string {
-  return audioPath.replace(/\.wav$/i, ".mynotes.json");
+  return recordingSidecarPath(audioPath, ".mynotes.json");
 }
 
 export function hasXaiLiveNotesDisclosure(host: Pick<HostStore, "getLiveNotesDisclosure">): boolean {

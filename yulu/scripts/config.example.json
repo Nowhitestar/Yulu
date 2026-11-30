@@ -46,6 +46,7 @@
     "system_audio_device": null,
     "output_dir": "/path/to/Yulu/meeting-recordings",
     "format": "wav",
+    "archive_format": "aac",
     "silence_threshold": 0.01,
     "silence_duration_sec": 300,
     "half_duplex": true,

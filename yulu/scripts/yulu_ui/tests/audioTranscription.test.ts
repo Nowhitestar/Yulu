@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -114,6 +114,50 @@ describe("AudioTranscriptionService", () => {
       expect(local.start).not.toHaveBeenCalled();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("decodes a compressed recording to a temporary WAV for the local engine", async () => {
+    const { local, xai } = setup("local");
+    const root = mkdtempSync(join(tmpdir(), "yulu-local-m4a-"));
+    try {
+      const m4a = join(root, "Weekly_20261130_090000.m4a");
+      writeFileSync(m4a, "aac");
+      let decodedTo = "";
+      const decodeToWav = vi.fn(async (_source: string, target: string) => {
+        decodedTo = target;
+        const pcm = Buffer.alloc(48_000 * 4);
+        const header = Buffer.alloc(44);
+        header.write("RIFF", 0, "ascii");
+        header.writeUInt32LE(36 + pcm.length, 4);
+        header.write("WAVEfmt ", 8, "ascii");
+        header.writeUInt32LE(16, 16);
+        header.writeUInt16LE(1, 20);
+        header.writeUInt16LE(2, 22);
+        header.writeUInt32LE(48_000, 24);
+        header.writeUInt32LE(192_000, 28);
+        header.writeUInt16LE(4, 32);
+        header.writeUInt16LE(16, 34);
+        header.write("data", 36, "ascii");
+        header.writeUInt32LE(pcm.length, 40);
+        writeFileSync(target, Buffer.concat([header, pcm]));
+      });
+      local.finish.mockResolvedValueOnce({ updates: { mic: { stable: [{ text: "从压缩录音转写", endMs: 900 }] } } } as never);
+      const service = new AudioTranscriptionService(
+        { read: () => ({ transcription: { engine: "local" } }) } as never,
+        local as never,
+        xai as never,
+        () => true,
+        undefined,
+        { decodeToWav },
+      );
+
+      await expect(service.transcribeFile(m4a, "zh")).resolves.toMatchObject({ transcript: "从压缩录音转写" });
+      expect(decodeToWav).toHaveBeenCalledWith(m4a, expect.stringMatching(/recording\.wav$/));
+      expect(local.feed).toHaveBeenCalled();
+      expect(existsSync(decodedTo)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 

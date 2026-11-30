@@ -188,7 +188,9 @@ function isTab(v: string | null): v is Tab {
   return v === "transcript" || v === "summary" || v === "notes" || v === "raw";
 }
 
-function audioSrcFor(data: { stem: string; audioFile?: string | null; audioMtimeMs?: number | null }): string {
+/** The recording's audio URL, or null once its audio was removed (ADR-014). */
+function audioSrcFor(data: { stem: string; audioFile?: string | null; audioMtimeMs?: number | null; audioRemoved?: boolean }): string | null {
+  if (data.audioRemoved) return null;
   const audioVersion = typeof data.audioMtimeMs === "number" ? `?v=${Math.trunc(data.audioMtimeMs)}` : "";
   return `/files/meetings/${data.audioFile ?? `${data.stem}.wav`}${audioVersion}`;
 }
@@ -842,8 +844,10 @@ export function RecordingReader() {
                 state={deriveButtonState("transcribe")}
                 error={buttonError("transcribe")}
                 onClick={handleTranscribe}
-                disabled={!data.wavPath || taskActionBlocked || manualActionPending}
-                disabledReason={!data.wavPath ? t("reader.disabled.wavMissing") : actionsDisabledReason}
+                disabled={!data.audioPath || taskActionBlocked || manualActionPending}
+                disabledReason={!data.audioPath
+                  ? t(data.audioRemoved ? "reader.disabled.audioRemoved" : "reader.disabled.wavMissing")
+                  : actionsDisabledReason}
               />
               <button type="button" className="menu-item" data-close onClick={startRename}>{t("reader.title.rename")}</button>
               <div className="menu-sep" />
@@ -935,7 +939,9 @@ export function RecordingReader() {
           </div>
         )}
 
-        {mountedAudioSrc === audioSrc ? (
+        {audioSrc === null ? (
+          <p className="reader-audio-removed" role="note">{t("reader.audioRemoved")}</p>
+        ) : mountedAudioSrc === audioSrc ? (
           <AudioPlayer src={audioSrc} initialSeek={initialSeek} />
         ) : (
           <div className="audioplayer audioplayer-deferred" aria-hidden="true">

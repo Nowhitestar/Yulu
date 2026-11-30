@@ -30,10 +30,10 @@ you are using. No Yulu account or virtual audio device required.
   with a global shortcut. Optional xAI cleanup has three editing levels and
   separate punctuation styles; the original text stays available.
 
-[What's new in v0.33.0](docs/release-notes/v0.33.0.md):
-live notes diagrams stay readable — small top-to-bottom drawings that never
-shrink below readable text, and a click opens any diagram full size with zoom
-and pan. Drag the live notes panel's edges to size it; it remembers.
+[What's new in v0.34.0](docs/release-notes/v0.34.0.md):
+processed recordings are saved as AAC, about 43 MB an hour instead of 690 MB,
+with both channels kept. **Settings → Storage** compresses earlier recordings
+and, only when you confirm, removes old audio while keeping the text.
 
 ## Features
 

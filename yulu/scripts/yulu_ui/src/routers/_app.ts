@@ -24,6 +24,7 @@ import { dictationTextRouter } from "./dictationText.js";
 import { liveNotesRouter } from "./liveNotes.js";
 import { permissionsRouter } from "./permissions.js";
 import { mcpAgentsRouter } from "./mcpAgents.js";
+import { storageRouter } from "./storage.js";
 
 export const appRouter = router({
   recordings:   recordingsRouter,
@@ -51,6 +52,7 @@ export const appRouter = router({
   liveNotes: liveNotesRouter,
   permissions: permissionsRouter,
   mcpAgents: mcpAgentsRouter,
+  storage: storageRouter,
 });
 
 export type AppRouter = typeof appRouter;
