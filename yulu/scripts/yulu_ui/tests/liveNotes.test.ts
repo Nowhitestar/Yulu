@@ -258,7 +258,22 @@ describe("live notes disclosure", () => {
 });
 
 describe("live notes diagrams", () => {
-  it("asks for small top-to-bottom diagrams that fit the narrow panel", async () => {
+  it("keeps notes as text and asks for a diagram only when bullets would be hard to follow", async () => {
+    const s = setup();
+    s.service.started({ audioPath: s.audioPath, stem: "Review_20261119_093000", title: "Review" });
+    s.service.transcript({ audioPath: s.audioPath, stableText: "We switch to incremental push. Agent Key rolls it out." });
+    await settle(s.service);
+    const { system } = sent(s.request);
+    expect(system).toContain("Most notes need no diagram.");
+    expect(system).toContain("only when the meeting works through a process with several steps and branches");
+    expect(system).toContain("A list, a comparison, a single decision or a simple sequence of two or three steps stays as text.");
+    expect(system).toContain("Never put more than two diagrams in the whole notes, and never two for the same topic");
+    expect(system).toContain("When previousNotes has a diagram that does not meet this bar, replace it with bullets.");
+    expect(system).not.toContain("one small diagram per topic");
+    s.service.close();
+  });
+
+  it("still shapes the diagrams it does draw for the narrow panel", async () => {
     const s = setup();
     s.service.started({ audioPath: s.audioPath, stem: "Review_20261119_093000", title: "Review" });
     s.service.transcript({ audioPath: s.audioPath, stableText: "We switch to incremental push. Agent Key rolls it out." });
@@ -268,7 +283,6 @@ describe("live notes diagrams", () => {
     expect(system).toContain("never LR");
     expect(system).toContain("at most 10 nodes");
     expect(system).toContain("at most 4 participants");
-    expect(system).toContain("one small diagram per topic");
     s.service.close();
   });
 });

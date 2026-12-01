@@ -379,9 +379,13 @@ starts one as soon as 20 seconds have passed since the last update, and a final
 update runs when the recording stops.
 A changed section is briefly highlighted. A failed update keeps the earlier
 notes and shows a quiet line; the next update is a new request, never another
-model or provider. Notes can include lists, tables and Mermaid diagrams, which
-are drawn on the Mac. Live notes ask for small top-to-bottom diagrams that suit
-the narrow panel. A diagram is never shrunk below readable text (11 points): a
+model or provider. Notes are mostly lists and tables. A Mermaid diagram, drawn
+on the Mac, is added only when the meeting works through a process with several
+steps and branches, a hand-off between several parties, or a structure of
+connected parts that bullets would make hard to follow; the notes hold at most
+two, never two for the same topic, and an earlier diagram that does not meet
+that bar is turned back into bullets. Diagrams are small and read top to bottom
+to suit the narrow panel. A diagram is never shrunk below readable text (11 points): a
 wider one scrolls sideways, with the hidden side fading out. Click a diagram, or
 focus it and press Return, to open it full size over the notes: pinch, ⌘+ / ⌘−
 or the buttons zoom, dragging or scrolling pans, **Fit** shows all of it, the
