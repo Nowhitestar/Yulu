@@ -4,6 +4,13 @@ All notable changes to Yulu are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.35.0](https://github.com/Nowhitestar/Yulu/compare/v0.34.1...v0.35.0) (2026-12-02)
+
+
+### Features
+
+* **meetings:** ask whether to stop when the recorded meeting seems over ([#284](https://github.com/Nowhitestar/Yulu/issues/284)) ([9c328c2](https://github.com/Nowhitestar/Yulu/commit/9c328c263196e62cfbaab021d6e47a1308100be0))
+
 ## [0.34.1](https://github.com/Nowhitestar/Yulu/compare/v0.34.0...v0.34.1) (2026-12-02)
 
 
