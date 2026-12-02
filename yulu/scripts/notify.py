@@ -36,12 +36,16 @@ def send_event(kind, event_id, title="", stem=None):
         return False
 
 
-def _ask(meeting_title, mode, timeout=None):
+def _ask(meeting_title, mode, timeout=None, reason="", app=""):
     declared = os.environ.get("YULU_NATIVE_HELPER_DIR")
     prompt = (Path(declared) if declared else SCRIPT_DIR) / "meeting_prompt"
     args = [str(prompt), meeting_title, "", "record", mode]
     if timeout is not None:
         args.append(str(max(1, int(timeout))))
+    if reason:
+        args += ["--reason", reason]
+    if app:
+        args += ["--app", app]
     try:
         result = subprocess.run(args, capture_output=True, text=True,
                                 timeout=None if timeout is None else max(1, int(timeout)) + 5)
@@ -56,8 +60,9 @@ def ask_record(meeting_title, timeout=None):
     return "开始录制" if _ask(meeting_title, "record", timeout) == "record" else "忽略"
 
 
-def ask_stop(meeting_title, timeout=None):
-    return "停止录制" if _ask(meeting_title, "stop", timeout) == "stop" else "继续录制"
+def ask_stop(meeting_title, timeout=None, reason="", app=""):
+    """reason says why: scheduled, silence or window_closed (with the app)."""
+    return "停止录制" if _ask(meeting_title, "stop", timeout, reason, app) == "stop" else "继续录制"
 
 
 def notify_stop(meeting_title, reason="manual", stem=None):
@@ -75,7 +80,7 @@ def main():
     if options.action == "ask_record":
         print(ask_record(title))
     elif options.action == "ask_stop":
-        print(ask_stop(title))
+        print(ask_stop(title, reason=args[1] if len(args) > 1 else "", app=args[2] if len(args) > 2 else ""))
     else:
         if options.action == "notify_stop":
             ok = notify_stop(title, args[1] if len(args) > 1 else "manual", args[2] if len(args) > 2 else None)

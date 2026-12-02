@@ -11,6 +11,13 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "yulu" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 
+@pytest.fixture(autouse=True)
+def _private_stop_prompt_lock(monkeypatch, tmp_path):
+    # Stop prompts take a lock in the runtime directory; keep tests out of it.
+    import meeting_daemon
+    monkeypatch.setattr(meeting_daemon, "STOP_PROMPT_LOCK", tmp_path / "stop-prompt.lock")
+
+
 class _Response:
     def __init__(self, status=202):
         self.status = status
@@ -451,3 +458,69 @@ def test_notification_delivery_failure_cannot_block_durable_completion(monkeypat
     monkeypatch.setattr(meeting_daemon, "_dispatch_recording_completed", lambda *args: completions.append(args))
     assert meeting_daemon._stop_and_process() is True
     assert completions[0][0] == str(wav.resolve())
+
+
+def _auto_stop_harness(monkeypatch, choice):
+    import meeting_daemon
+
+    runs, stops, events = [], [], []
+    monkeypatch.setattr(meeting_daemon, "load_state", lambda: {})
+    monkeypatch.setattr(
+        meeting_daemon,
+        "recording_info",
+        lambda _state: {"title": "Team Sync", "meeting_id": "meeting-1", "audio_path": "/a.wav", "started_at": "t"},
+    )
+    monkeypatch.setattr(
+        meeting_daemon.subprocess,
+        "run",
+        lambda args, **_kwargs: runs.append(args) or SimpleNamespace(stdout=choice),
+    )
+    monkeypatch.setattr(meeting_daemon, "_add_runtime_event", events.append)
+    monkeypatch.setattr(meeting_daemon, "_stop_and_process", lambda stop_reason="manual": stops.append(stop_reason) or True)
+    return meeting_daemon, runs, stops, events
+
+
+@pytest.mark.parametrize("args,reason,app", [
+    ((), "scheduled", ""),
+    (("--reason", "silence"), "silence", ""),
+    (("--reason", "window_closed", "--app", "zoom.us"), "window_closed", "zoom.us"),
+    (("--reason", "anything-else"), "scheduled", ""),
+])
+def test_auto_stop_tells_the_dialog_why_it_asks(monkeypatch, args, reason, app):
+    meeting_daemon, runs, stops, _events = _auto_stop_harness(monkeypatch, "停止录制")
+    meeting_daemon.cmd_auto_stop(args)
+    assert runs[0][2:] == ["ask_stop", "Team Sync", reason, app]
+    assert stops == ["manual"]
+
+
+def test_keeping_a_recording_after_a_closed_window_does_not_schedule_another_question(monkeypatch):
+    meeting_daemon, _runs, stops, events = _auto_stop_harness(monkeypatch, "继续录制")
+    meeting_daemon.cmd_auto_stop(("--reason", "window_closed", "--app", "zoom.us"))
+    assert stops == [] and events == []
+
+
+def test_keeping_a_recording_after_silence_asks_again_later(monkeypatch):
+    meeting_daemon, _runs, stops, events = _auto_stop_harness(monkeypatch, "继续录制")
+    meeting_daemon.cmd_auto_stop(("--reason", "silence"))
+    assert stops == []
+    assert [event["kind"] for event in events] == ["ask_stop"]
+
+
+def test_only_one_stop_question_is_on_screen(monkeypatch):
+    import fcntl
+    import os
+
+    meeting_daemon, runs, stops, events = _auto_stop_harness(monkeypatch, "停止录制")
+    holder = os.open(meeting_daemon.STOP_PROMPT_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        meeting_daemon.cmd_auto_stop(("--reason", "window_closed"))
+        assert runs == [] and stops == [] and events == []
+        # A scheduled question that finds one open is not lost: it comes back later.
+        meeting_daemon.cmd_auto_stop(())
+        assert runs == [] and stops == []
+        assert [event["kind"] for event in events] == ["ask_stop"]
+    finally:
+        os.close(holder)
+    meeting_daemon.cmd_auto_stop(("--reason", "window_closed"))
+    assert len(runs) == 1 and stops == ["manual"]

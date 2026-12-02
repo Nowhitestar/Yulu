@@ -211,7 +211,8 @@ Relevant sections:
   `transcription.dictation.voice_chat_scope`/`cleanup_model`,
   `status_agent.hotkeys.voice_chat`) are archived on upgrade and rejected on write;
 - `status_agent`: menu-bar and global shortcut preferences;
-- `calendars` / `meeting_detection`: when to offer native recording;
+- `calendars` / `meeting_detection`: when to offer native recording, and
+  (`meeting_detection.end_prompt`) when to ask whether to stop it;
 - `ui.theme`: presentation.
 
 The Host archives and removes retired inference and Yulu-owned external-delivery

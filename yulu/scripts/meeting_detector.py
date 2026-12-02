@@ -10,6 +10,9 @@
 - 检测持续 stable_sec 后才弹窗
 - 同一 meeting signature 有 cooldown，避免重复询问
 - 已在录制时不弹窗
+
+录制中还会留意会议是否结束：本次录音期间出现过的会议窗口关闭一段时间、
+对方也没有声音了，就询问要不要停止录音（只询问，从不自动停止）。
 """
 
 import argparse
@@ -31,7 +34,11 @@ from application_paths import (
     LEGACY_READ_ONLY_DATA_DIR,
     LOGS_DIR,
 )
-from state_store import is_recording_active as state_recording_active, load_state as load_recording_state
+from state_store import (
+    is_recording_active as state_recording_active,
+    load_state as load_recording_state,
+    recording_info,
+)
 
 CONFIG_DIR = DURABLE_DATA_DIR
 STATE_PATH = CONFIG_DIR / ".detector_state.json"
@@ -42,6 +49,11 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 
 DEFAULT_CONFIG = {
     "enabled": True,
+    # Ask whether to stop when the recorded meeting's window closes.
+    "end_prompt": True,
+    "end_window_grace_sec": 20,
+    "end_quiet_sec": 30,
+    "end_prompt_cooldown_sec": 600,
     "interval_sec": 10,
     "stable_sec": 15,
     "prompt_cooldown_sec": 1800,
@@ -112,6 +124,38 @@ def _query_audio_daemon():
         return resp.get("windows", [])
     except Exception:
         return None
+
+
+def _query_capture_status():
+    """The capture daemon's status, or None when it cannot be reached."""
+    if not AUDIO_DAEMON_SOCKET.exists():
+        return None
+    try:
+        import socket
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(3)
+        sock.connect(str(AUDIO_DAEMON_SOCKET))
+        sock.sendall(b'{"action":"status"}')
+        sock.shutdown(socket.SHUT_WR)
+        data = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        sock.close()
+        status = json.loads(data.decode())
+        return status if isinstance(status, dict) else None
+    except Exception:
+        return None
+
+
+def _system_quiet_seconds(status):
+    """How long the other side (system audio) has been quiet, if known."""
+    if not status or status.get("recording") is not True:
+        return None
+    value = status.get("systemQuietSec")
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 def _has_permission():
@@ -387,6 +431,112 @@ def prompt_recording(title):
     )
 
 
+class MeetingEndWatch:
+    """Notices that the meeting being recorded has probably ended.
+
+    Every meeting window seen during this recording is remembered by app and
+    title. When one of them has been gone for ``window_grace_sec`` and the
+    other side (system audio) has been quiet for ``quiet_sec``, it is time to
+    ask. Following each window, not "any meeting window", lets the end of a
+    Zoom call count while the Zoom home window stays open; requiring quiet
+    keeps a browser tab switch or a minimised window from looking like the end
+    of a call. A window is asked about once, and asking never repeats within
+    ``cooldown_sec``; whether to stop is always the attendee's choice.
+    """
+
+    def __init__(self, window_grace_sec=20, quiet_sec=30, cooldown_sec=600):
+        self.window_grace_sec = window_grace_sec
+        self.quiet_sec = quiet_sec
+        self.cooldown_sec = cooldown_sec
+        self._reset(None)
+
+    def _reset(self, key):
+        self.recording_key = key
+        self.seen = {}  # (app, title) -> {"app", "title", "absent_since"}
+        self.last_prompt_at = None
+
+    @staticmethod
+    def _windows(meeting):
+        rows = meeting.get("matches") or (
+            [{"app": meeting.get("app", ""), "title": meeting.get("window", "")}] if meeting.get("active") else []
+        )
+        keys = {}
+        for row in rows:
+            app = str(row.get("app") or "").strip()
+            title = normalize_title(str(row.get("title") or ""))
+            if app or title:
+                keys[(app, title)] = {"app": app, "title": title}
+        return keys
+
+    def observe(self, now, recording, meeting, system_quiet_sec):
+        """Return ``{"app", "title"}`` of a closed meeting window when it is
+        time to ask, else None."""
+        if not recording:
+            self._reset(None)
+            return None
+        key = (recording.get("audio_path") or recording.get("file_path") or "", recording.get("started_at") or "")
+        if key != self.recording_key:
+            self._reset(key)
+        meeting = meeting or {}
+        # A visible app alone (no window titles), or unreadable windows, says
+        # nothing about whether the meeting ended.
+        if meeting.get("fallback") or meeting.get("permission_hint"):
+            return None
+        if not meeting.get("active") and "windows" not in meeting:
+            return None
+        present = self._windows(meeting) if meeting.get("active") else {}
+        for window_key, window in present.items():
+            self.seen[window_key] = {**window, "absent_since": None}
+        closed = []
+        for window_key, window in self.seen.items():
+            if window_key in present:
+                continue
+            if window["absent_since"] is None:
+                window["absent_since"] = now
+            if now - window["absent_since"] >= self.window_grace_sec:
+                closed.append(window_key)
+        if not closed:
+            return None
+        if system_quiet_sec is None or system_quiet_sec < self.quiet_sec:
+            return None
+        if self.last_prompt_at is not None and now - self.last_prompt_at < self.cooldown_sec:
+            return None
+        self.last_prompt_at = now
+        first = self.seen[closed[0]]
+        for window_key in closed:
+            self.seen.pop(window_key, None)  # asked once; a window that returns is watched again
+        return {"app": first["app"], "title": first["title"]}
+
+
+def _end_watch_for(cfg):
+    return MeetingEndWatch(
+        window_grace_sec=float(cfg.get("end_window_grace_sec", 20)),
+        quiet_sec=float(cfg.get("end_quiet_sec", 30)),
+        cooldown_sec=float(cfg.get("end_prompt_cooldown_sec", 600)),
+    )
+
+
+def prompt_stop(app):
+    """Ask whether to stop; meeting_daemon owns the dialog and the stop."""
+    daemon = SCRIPT_DIR / "meeting_daemon.py"
+    command = [sys.executable, str(daemon), "auto_stop", "--reason", "window_closed"]
+    if app:
+        command += ["--app", app]
+    subprocess.Popen(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=os.environ.get("YULU_MANAGED_REMINDERS") != "1",
+    )
+
+
+def current_recording():
+    try:
+        return recording_info(load_recording_state(RECORDING_STATE_PATH)) or None
+    except Exception:
+        return None
+
+
 def run_once(args):
     cfg = load_config()
     res = detect_meeting(cfg)
@@ -394,9 +544,13 @@ def run_once(args):
     return 0 if res.get("active") else 1
 
 
+def _ends_watched(cfg):
+    return bool(cfg.get("end_prompt", True))
+
+
 def run_daemon(args):
     cfg = load_config()
-    if not cfg.get("enabled", True):
+    if not cfg.get("enabled", True) and not _ends_watched(cfg):
         log("meeting_detection disabled")
         return
 
@@ -410,12 +564,18 @@ def run_daemon(args):
     active_since = None
     active_sig = None
     last_permission_error = 0
+    end_watch = _end_watch_for(cfg)
 
-    log(f"meeting detector started (interval={interval}s stable={stable_sec}s cooldown={cooldown}s)")
+    log(
+        f"meeting detector started (interval={interval}s stable={stable_sec}s cooldown={cooldown}s "
+        f"start_prompts={bool(cfg.get('enabled', True))} end_prompts={_ends_watched(cfg)})"
+    )
     try:
         while True:
             cfg = load_config()
-            if not cfg.get("enabled", True):
+            start_prompts = bool(cfg.get("enabled", True))
+            end_prompts = _ends_watched(cfg)
+            if not start_prompts and not end_prompts:
                 time.sleep(interval)
                 continue
 
@@ -426,6 +586,21 @@ def run_daemon(args):
             if hint and now - last_permission_error > 300:
                 log(f"⚠️ {hint}")
                 last_permission_error = now
+
+            # While recording: ask whether to stop once the meeting looks over.
+            recording = current_recording() if end_prompts else None
+            if recording:
+                quiet = _system_quiet_seconds(_query_capture_status())
+                ended = end_watch.observe(now, recording, res, quiet)
+                if ended:
+                    log(f"🏁 meeting window closed and the other side is quiet: {ended.get('app')} | {ended.get('title')}")
+                    prompt_stop(ended.get("app", ""))
+            else:
+                end_watch.observe(now, None, res, None)
+
+            if not start_prompts:
+                time.sleep(interval)
+                continue
 
             if not res.get("active"):
                 active_since = None

@@ -282,7 +282,7 @@ def test_meeting_silence_threshold_prompts_instead_of_stopping_capture_directly(
     assert "launchMeetingSilencePrompt()" in body
     assert "SYS_DISABLED" in body
     assert 'appendingPathComponent("meeting_daemon.py")' in src
-    assert 'meetingDaemon.path, "auto_stop"' in src
+    assert 'meetingDaemon.path, "auto_stop", "--reason", "silence"' in src
 
 
 def test_smappservice_capture_uses_only_the_bundled_python_for_silence_prompt():
@@ -292,7 +292,7 @@ def test_smappservice_capture_uses_only_the_bundled_python_for_silence_prompt():
     body = src[start:end]
 
     assert "bundledPythonExecutable()" in body
-    assert 'task.arguments = ["-B", meetingDaemon.path, "auto_stop"]' in body
+    assert 'task.arguments = ["-B", meetingDaemon.path, "auto_stop", "--reason", "silence"]' in body
     assert 'environment["PYTHONDONTWRITEBYTECODE"] = "1"' in body
     assert 'URL(fileURLWithPath: "/usr/bin/env")' not in body
     assert '"python3", meetingDaemon.path' not in body
@@ -325,3 +325,14 @@ def test_dual_source_recording_writes_common_frames_not_zero_padded_max():
     assert "let micOnly = SYS_DISABLED" in body, (
         "mic-only recordings must remain explicitly gated by SYS_DISABLED"
     )
+
+
+def test_capture_status_reports_how_long_each_side_has_been_quiet():
+    src = _source()
+    start = src.index("var recordingStatus: [String: Any] {")
+    end = src.index("var micGain: Float {", start)
+    body = src[start:end]
+    assert 'status["systemQuietSec"]' in body
+    assert 'status["micQuietSec"]' in body
+    assert "lastSysAudioTime ?? startTime" in body
+    assert "lastMicAudioTime ?? startTime" in body

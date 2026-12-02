@@ -257,7 +257,7 @@ func launchMeetingSilencePrompt() -> Bool {
     }
     let task = Process()
     task.executableURL = python
-    task.arguments = ["-B", meetingDaemon.path, "auto_stop"]
+    task.arguments = ["-B", meetingDaemon.path, "auto_stop", "--reason", "silence"]
     var environment = ProcessInfo.processInfo.environment
     environment["PYTHONPATH"] = scriptDir.path
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -729,6 +729,12 @@ class AudioRecorder {
             ]
             if isRecordingState, let startTime {
                 status["recordingStartedAt"] = startTime.timeIntervalSince1970 * 1_000
+                // How long each side has been quiet: the meeting detector asks
+                // whether to stop when the meeting window closes and the
+                // other side has gone quiet.
+                let now = Date()
+                status["systemQuietSec"] = max(0, now.timeIntervalSince(lastSysAudioTime ?? startTime))
+                status["micQuietSec"] = max(0, now.timeIntervalSince(lastMicAudioTime ?? startTime))
             }
             return status
         }

@@ -58,14 +58,40 @@ struct MeetingPrompt {
     let link: String
     let primaryAction: String
     let stopping: Bool
+    /// Why a stop question is asked: "scheduled" (default), "silence" or
+    /// "window_closed"; `app` names the meeting app whose window closed.
+    var reason: String = "scheduled"
+    var app: String = ""
 
-    var heading: String { stopping ? L("会议结束了吗？", "Has the meeting ended?") : L("开始录音？", "Start recording?") }
+    /// Yulu noticed the meeting may be over, rather than reaching a set time.
+    var detectedEnd: Bool { stopping && (reason == "silence" || reason == "window_closed") }
+
+    var heading: String {
+        if !stopping { return L("开始录音？", "Start recording?") }
+        return detectedEnd
+            ? L("会议可能已经结束，要停止录音吗？", "The meeting may have ended. Stop recording?")
+            : L("会议结束了吗？", "Has the meeting ended?")
+    }
     var detail: String {
         let clean = title.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
         let subject = clean.isEmpty ? L("未命名会议", "Untitled meeting") : String(clean.prefix(240)) + (clean.count > 240 ? "…" : "")
-        return stopping
-            ? subject + "\n" + L("已到预计结束时间，录音仍在继续。", "The scheduled end time has passed. Recording is still running.")
-            : subject
+        guard stopping else { return subject }
+        let appName = app.trimmingCharacters(in: .whitespacesAndNewlines)
+        let why: String
+        switch reason {
+        case "window_closed":
+            why = appName.isEmpty
+                ? L("会议窗口已经关闭，也听不到对方的声音了。录音仍在继续。",
+                    "The meeting window has closed and the other side has gone quiet. Recording is still running.")
+                : L("\(appName) 的会议窗口已经关闭，也听不到对方的声音了。录音仍在继续。",
+                    "The \(appName) meeting window has closed and the other side has gone quiet. Recording is still running.")
+        case "silence":
+            why = L("已经有一段时间听不到任何声音了。录音仍在继续。",
+                    "There has been no sound for a while. Recording is still running.")
+        default:
+            why = L("已到预计结束时间，录音仍在继续。", "The scheduled end time has passed. Recording is still running.")
+        }
+        return subject + "\n" + why
     }
     var defaultTitle: String { stopping ? L("继续录音", "Keep recording") : L("开始录音", "Start recording") }
     var otherTitle: String { stopping ? L("停止录音", "Stop recording") : L("暂不录音", "Not now") }
@@ -152,14 +178,35 @@ if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "--self-test"
     exit(0)
 }
 let args = CommandLine.arguments
+// After title, link, primary action and mode: an optional timeout in seconds,
+// then optional `--reason <scheduled|silence|window_closed>` and `--app <name>`.
+var timeoutArgument: TimeInterval?
+var stopReason = "scheduled"
+var closedApp = ""
+var optionIndex = 5
+while optionIndex < args.count {
+    let option = args[optionIndex]
+    if option == "--reason", optionIndex + 1 < args.count {
+        stopReason = args[optionIndex + 1]
+        optionIndex += 2
+    } else if option == "--app", optionIndex + 1 < args.count {
+        closedApp = String(args[optionIndex + 1].prefix(80))
+        optionIndex += 2
+    } else {
+        if timeoutArgument == nil { timeoutArgument = TimeInterval(option) }
+        optionIndex += 1
+    }
+}
 let prompt = MeetingPrompt(
     title: args.count > 1 ? args[1] : L("未命名会议", "Untitled meeting"),
     link: args.count > 2 ? args[2] : "",
     primaryAction: args.count > 3 ? args[3] : "record",
-    stopping: args.count > 4 && args[4] == "stop"
+    stopping: args.count > 4 && args[4] == "stop",
+    reason: stopReason,
+    app: closedApp
 )
 let app = NSApplication.shared
-let delegate = PromptApp(prompt: prompt, timeout: args.count > 5 ? TimeInterval(args[5]) : nil)
+let delegate = PromptApp(prompt: prompt, timeout: timeoutArgument)
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()

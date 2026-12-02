@@ -38,6 +38,7 @@ export function AutomationSection({ tracker }: AutomationSectionProps) {
 
   const md = (cfg.meeting_detection ?? {}) as {
     enabled?: boolean;
+    end_prompt?: boolean;
     interval_sec?: number;
     stable_sec?: number;
     prompt_cooldown_sec?: number;
@@ -58,6 +59,15 @@ export function AutomationSection({ tracker }: AutomationSectionProps) {
         onCommit={commit("meeting_detection.enabled") as (v: boolean) => void}
         disabled={isBlocked("meeting_detection.enabled")}
         status={tracker.statusFor("meeting_detection.enabled")}
+      />
+      <InlineEditRow
+        label={t("settings.automation.endPrompt.label")}
+        help={t("settings.automation.endPrompt.help")}
+        type="toggle"
+        value={md.end_prompt ?? true}
+        onCommit={commit("meeting_detection.end_prompt") as (v: boolean) => void}
+        disabled={isBlocked("meeting_detection.end_prompt")}
+        status={tracker.statusFor("meeting_detection.end_prompt")}
       />
       <AdvancedDisclosure title={t("settings.automation.match.heading")} note="">
       <InlineEditRow

@@ -115,6 +115,7 @@ export const SETTINGS: SettingDef[] = [
   { path: "agent_pipeline.auto_process_recordings", category: "automation", label: "Automatic recording processing", type: "toggle", validate: z.boolean(), reload: R.none },
   // meeting_detection: the detector daemon reads config at startup, so changes restart it.
   { path: "meeting_detection.enabled",             category: "automation", label: "Meeting detection",  type: "toggle",  validate: z.boolean(),       reload: R.restart("detector") },
+  { path: "meeting_detection.end_prompt",          category: "automation", label: "Ask to stop when the meeting ends", type: "toggle", validate: z.boolean(), reload: R.restart("detector") },
   { path: "meeting_detection.interval_sec",        category: "automation", label: "Poll interval (s)",  type: "number",  validate: z.number().min(1), reload: R.restart("detector") },
   { path: "meeting_detection.stable_sec",          category: "automation", label: "Stable window (s)",  type: "number",  validate: z.number().min(1), reload: R.restart("detector") },
   { path: "meeting_detection.prompt_cooldown_sec", category: "automation", label: "Prompt cooldown (s)", type: "number", validate: z.number().min(0), reload: R.restart("detector") },

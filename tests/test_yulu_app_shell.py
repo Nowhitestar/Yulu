@@ -236,7 +236,7 @@ def test_capture_bundled_python_disables_bytecode_writes_explicitly():
         "\n}\n", 1
     )[0]
 
-    assert 'task.arguments = ["-B", meetingDaemon.path, "auto_stop"]' in prompt
+    assert 'task.arguments = ["-B", meetingDaemon.path, "auto_stop", "--reason", "silence"]' in prompt
     assert 'environment["PYTHONDONTWRITEBYTECODE"] = "1"' in prompt
 
 

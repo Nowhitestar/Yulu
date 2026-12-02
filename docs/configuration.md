@@ -78,6 +78,7 @@ conversation (ADR-010); ask about meetings in your own Agent through Yulu MCP.
   ],
   "meeting_detection": {
     "enabled": true,
+    "end_prompt": true,
     "interval_sec": 10,
     "stable_sec": 15,
     "prompt_cooldown_sec": 1800
@@ -106,7 +107,7 @@ runtime keys are archived and removed on Host startup.
 | `output_dir` | `~/Movies/Yulu` | Recording content root. The Host accepts completed recordings only from this root. |
 | `mic_device` | `""` | Optional native microphone selection. Empty uses the current default. |
 | `silence_threshold` | `0.01` | System-audio silence threshold used by capture behavior. |
-| `silence_duration_sec` | `300` | Auto-stop threshold for prolonged silence. |
+| `silence_duration_sec` | `300` | After this many seconds with no sound on either the microphone or system audio, Yulu asks whether to stop a meeting recording; dictation stops by itself. |
 | `half_duplex` | `true` | Prefer system audio while others speak and microphone during system silence. |
 | `archive_format` | `"aac"` | How a recording is kept once its transcript and summary are done: `"aac"` compresses it to `<stem>.m4a` (about 43 MB an hour); `"wav"` keeps the captured WAV (about 690 MB an hour). Capture is always WAV. |
 
@@ -551,6 +552,32 @@ The recommended calendar source is `type: "macos"`, which reuses calendars
 already visible in macOS Calendar. `watch_calendars` may be empty for all visible
 calendars or contain explicit names. `meeting_detection` controls window polling,
 stability, and cooldown for recording prompts.
+
+### Asking whether to stop when a meeting ends
+
+Yulu never stops a meeting recording on its own; it asks. **Keep recording**
+is the default button and the Escape answer, and a question that is not
+answered leaves the recording running. Only one such question is on screen at a
+time. Yulu asks when:
+
+- **The meeting window closed** (`meeting_detection.end_prompt`, default
+  `true`; **Settings → Meeting reminders → Ask to stop when the meeting
+  ends**). While recording, the meeting detector remembers each meeting window
+  it sees, such as a Zoom or Tencent Meeting call window, a Google Meet tab or a
+  WeChat call. When one of them has been gone for `end_window_grace_sec`
+  (default `20`) and the other side has been quiet for `end_quiet_sec`
+  (default `30`), it asks. Requiring both keeps a tab switch or a minimised
+  window during a conversation from counting. It asks about a window once and
+  not more often than every `end_prompt_cooldown_sec` (default `600`). The
+  detector needs window titles; with only a visible app name it does not guess.
+- **There has been no sound for a while**: both the microphone and system
+  audio below `audio.silence_threshold` for `audio.silence_duration_sec`
+  (default 300 seconds).
+- **The scheduled end time passed** for a recording started from a calendar or
+  meeting prompt; keeping the recording asks again 30 minutes later.
+
+The meeting detector runs when either `meeting_detection.enabled` (prompts to
+record) or `meeting_detection.end_prompt` is on.
 
 Interactive calendar reasoning and other connector actions belong to the selected
 general Agent.

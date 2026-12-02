@@ -99,7 +99,7 @@ describe("settingsRegistry", () => {
     }
   });
   it("meeting_detection 4 项改完都要 restart detector", () => {
-    for (const p of ["meeting_detection.enabled", "meeting_detection.interval_sec", "meeting_detection.stable_sec", "meeting_detection.prompt_cooldown_sec"]) {
+    for (const p of ["meeting_detection.enabled", "meeting_detection.end_prompt", "meeting_detection.interval_sec", "meeting_detection.stable_sec", "meeting_detection.prompt_cooldown_sec"]) {
       expect(reloadFor(p)).toEqual({ kind: "restart", daemons: ["detector"] });
     }
   });
