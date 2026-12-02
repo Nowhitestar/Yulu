@@ -38,7 +38,7 @@ provider, model, connection, or credential source.
 
 | Layer | Current owner | Contract |
 |---|---|---|
-| Native capture | `Yulu.app`, `audio_daemon.swift` | Capture through ScreenCaptureKit and AVFoundation; expose start/stop/status over `audio_daemon.sock` |
+| Native capture | `Yulu.app`, `audio_daemon.swift` | Capture through ScreenCaptureKit and AVFoundation; place the microphone and system audio on one 48 kHz timeline by capture time and remove the speakers' sound from the microphone channel; expose start/stop/status over `audio_daemon.sock` |
 | Capture edge | `record_audio.py`, `meeting_daemon.py`, dictation/status adapters | Control native capture; submit a completed-recording event; atomically spool when Host is unavailable |
 | Local Host | `yulu_ui/src/server.ts` | Loopback HTTP, tRPC, WebSocket, static UI, and authenticated MCP |
 | Audio transcription service | `audioTranscription.ts` | Lock a session to the explicitly selected local/xAI engine; serve realtime, final, and dictation requests without fallback |

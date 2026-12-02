@@ -510,7 +510,7 @@ section("echo_double_talk") {
     let scene = echoScene(seconds: 40, nearLevel: 1, echoGain: 0.3, nearFrom: 12)
     let result = cancel(scene)
     let range = Int(14.0 * 48000)..<Int(39.0 * 48000)
-    var nearEnergy = 0.0, damage = 0.0, residual = 0.0, echoEnergy = 0.0
+    var nearEnergy = 0.0, residual = 0.0, echoEnergy = 0.0
     for n in range {
         let near = Double(scene.near[n]) * 32767
         let out = Double(result.left[n + lead])
@@ -519,9 +519,8 @@ section("echo_double_talk") {
         residual += (out - near) * (out - near)
         echoEnergy += Double(scene.echo[n]) * 32767 * Double(scene.echo[n]) * 32767
     }
-    damage = residual
     report("double_talk_echo_reduction_db", decibels(echoEnergy / residual))
-    report("double_talk_voice_to_residual_db", decibels(nearEnergy / damage))
+    report("double_talk_voice_to_residual_db", decibels(nearEnergy / residual))
 }
 
 section("echo_headphones") {
