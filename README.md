@@ -30,18 +30,20 @@ you are using. No Yulu account or virtual audio device required.
   with a global shortcut. Optional xAI cleanup has three editing levels and
   separate punctuation styles; the original text stays available.
 
-[What's new in v0.34.0](docs/release-notes/v0.34.0.md):
-processed recordings are saved as AAC, about 43 MB an hour instead of 690 MB,
-with both channels kept. **Settings → Storage** compresses earlier recordings
-and, only when you confirm, removes old audio while keeping the text.
+[What's new in v0.35.0](docs/release-notes/v0.35.0.md):
+when the meeting you are recording seems to have ended — its window closed and
+the other side went quiet — Yulu asks whether to stop recording. Processed
+recordings are saved as AAC since [v0.34.0](docs/release-notes/v0.34.0.md).
 
 ## Features
 
 ### Recording meetings
 
 - **System audio and your microphone** in one native recording, with no meeting
-  bot or virtual audio device. A recording stops by itself after five minutes
-  of silence; the limit is adjustable.
+  bot or virtual audio device.
+- **Asks when the meeting seems over.** When the meeting window closes and the
+  other side goes quiet, or after five minutes of silence (adjustable), Yulu
+  asks whether to stop recording. It never stops a meeting on its own.
 - **Meeting reminders.** Connect macOS Calendar, or Google Calendar through
   `gog`, and Yulu offers to record when a meeting starts. For a meeting with a
   video link, **Record and join** opens the call and starts recording together.

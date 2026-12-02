@@ -46,7 +46,12 @@ class ReminderServices:
             self.enabled = {
                 "com.yulu.scheduler": True,
                 "com.yulu.calendar": any(c.get("enabled", False) for c in config.get("calendars", [])),
-                "com.yulu.detector": config.get("meeting_detection", {}).get("enabled", True),
+                # The detector prompts to record and, while recording, asks
+                # whether to stop once the meeting looks over.
+                "com.yulu.detector": bool(
+                    config.get("meeting_detection", {}).get("enabled", True)
+                    or config.get("meeting_detection", {}).get("end_prompt", True)
+                ),
             }
         except (OSError, ValueError, TypeError, AttributeError):
             # A malformed/unavailable config must not enable capture prompts.

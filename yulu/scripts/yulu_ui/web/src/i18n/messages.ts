@@ -867,7 +867,7 @@ export const en: Messages = {
   "settings.audio.silenceThreshold.label": "Silence threshold",
   "settings.audio.silenceThreshold.help": "RMS below this counts as silence",
   "settings.audio.silenceDuration.label": "Silence duration",
-  "settings.audio.silenceDuration.help": "seconds",
+  "settings.audio.silenceDuration.help": "Seconds with no sound on either side before Yulu asks whether to stop recording.",
   "settings.audio.backend.label": "Backend",
   "settings.audio.backend.help": "Only the native daemon backend is exposed in the app UI.",
 
@@ -1121,13 +1121,15 @@ export const en: Messages = {
 
   // ---- Settings: Automation section ----
   "settings.automation.heading": "When a meeting is detected",
-  "settings.automation.sub": "Get a recording prompt even when the meeting is not on your calendar.",
+  "settings.automation.sub": "Get a recording prompt even when the meeting is not on your calendar, and a question when the meeting you are recording seems to have ended.",
   "settings.automation.pipeline.enabled.label": "Transcripts and summaries",
   "settings.automation.pipeline.enabled.help": "Allow completed recordings to be transcribed and summarized.",
   "settings.automation.pipeline.autoProcess.label": "Process recordings automatically",
   "settings.automation.pipeline.autoProcess.help": "Start processing when a recording ends. When off, start it from the recording.",
   "settings.automation.enabled.label": "Remind me to record",
   "settings.automation.enabled.help": "Show a prompt when a meeting window is detected. Recording starts only after you choose to record.",
+  "settings.automation.endPrompt.label": "Ask to stop when the meeting ends",
+  "settings.automation.endPrompt.help": "While recording, if the meeting window closes and the other side has gone quiet, Yulu asks whether to stop. It never stops on its own.",
   "settings.automation.interval.label": "Check interval (seconds)",
   "settings.automation.interval.help": "How often to check the foreground window for a meeting.",
   "settings.automation.stable.label": "Wait before prompting (seconds)",
@@ -2111,7 +2113,7 @@ export const zh: Messages = {
   "settings.audio.silenceThreshold.label": "静音阈值",
   "settings.audio.silenceThreshold.help": "RMS 低于此值视为静音",
   "settings.audio.silenceDuration.label": "静音时长",
-  "settings.audio.silenceDuration.help": "秒",
+  "settings.audio.silenceDuration.help": "两边都没有声音持续多少秒后，询问是否停止录音。",
   "settings.audio.backend.label": "后端",
   "settings.audio.backend.help": "设置页目前只暴露原生 daemon 后端。",
 
@@ -2365,13 +2367,15 @@ export const zh: Messages = {
 
   // ---- Settings: Automation section ----
   "settings.automation.heading": "发现正在进行的会议",
-  "settings.automation.sub": "即使会议不在日历中，也能提示你开始录音。",
+  "settings.automation.sub": "即使会议不在日历中，也能提示你开始录音；录音的会议看起来结束时，会问你要不要停止。",
   "settings.automation.pipeline.enabled.label": "生成转写与摘要",
   "settings.automation.pipeline.enabled.help": "允许对已完成的录音生成文字和摘要。",
   "settings.automation.pipeline.autoProcess.label": "自动处理录音",
   "settings.automation.pipeline.autoProcess.help": "录音结束后自动开始处理；关闭后可在录音详情中手动开始。",
   "settings.automation.enabled.label": "提醒我录音",
   "settings.automation.enabled.help": "检测到会议窗口时显示提示，由你决定是否录音。",
+  "settings.automation.endPrompt.label": "会议结束时提醒停止录音",
+  "settings.automation.endPrompt.help": "录音时，如果会议窗口关闭、也听不到对方的声音了，Yulu 会问你要不要停止录音，不会自动停止。",
   "settings.automation.interval.label": "检查间隔（秒）",
   "settings.automation.interval.help": "多久检查一次前台窗口是否为会议。",
   "settings.automation.stable.label": "提示前等待（秒）",

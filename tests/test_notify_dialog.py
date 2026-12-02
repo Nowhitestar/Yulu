@@ -78,3 +78,25 @@ def test_missing_or_timed_out_prompt_never_starts_or_stops_capture(monkeypatch, 
     monkeypatch.setattr(notify.subprocess, "run", run)
     assert notify.ask_record("Meeting", timeout=1) == "忽略"
     assert notify.ask_stop("Meeting", timeout=1) == "继续录制"
+
+
+def test_stop_question_carries_the_reason_and_app(monkeypatch, tmp_path):
+    monkeypatch.setenv("YULU_NATIVE_HELPER_DIR", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(
+        notify.subprocess, "run",
+        lambda args, **kwargs: calls.append(args) or SimpleNamespace(returncode=0, stdout=json.dumps({"choice": "stop"})),
+    )
+    assert notify.ask_stop("Team Sync", reason="window_closed", app="zoom.us") == "停止录制"
+    assert calls[0] == [
+        str(tmp_path / "meeting_prompt"), "Team Sync", "", "record", "stop",
+        "--reason", "window_closed", "--app", "zoom.us",
+    ]
+
+
+def test_command_line_stop_question_passes_reason_and_app(monkeypatch):
+    seen = []
+    monkeypatch.setattr(notify, "ask_stop", lambda title, reason="", app="": seen.append((title, reason, app)) or "继续录制")
+    monkeypatch.setattr(sys, "argv", ["notify.py", "ask_stop", "Team Sync", "silence", ""])
+    assert notify.main() == 0
+    assert seen == [("Team Sync", "silence", "")]

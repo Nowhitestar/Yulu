@@ -14,6 +14,7 @@ const SCHEMA = [
   { path: "agent_pipeline.enabled", category: "automation", label: "Agent recording pipeline", type: "toggle", reload: { kind: "none" } },
   { path: "agent_pipeline.auto_process_recordings", category: "automation", label: "Automatic recording processing", type: "toggle", reload: { kind: "none" } },
   { path: "meeting_detection.enabled",             category: "automation", label: "Meeting detection",  type: "toggle", reload: { kind: "restart", daemons: ["detector"] } },
+  { path: "meeting_detection.end_prompt",          category: "automation", label: "Ask to stop when the meeting ends", type: "toggle", reload: { kind: "restart", daemons: ["detector"] } },
   { path: "meeting_detection.interval_sec",        category: "automation", label: "Poll interval (s)",  type: "number", reload: { kind: "restart", daemons: ["detector"] } },
   { path: "meeting_detection.stable_sec",          category: "automation", label: "Stable window (s)",  type: "number", reload: { kind: "restart", daemons: ["detector"] } },
   { path: "meeting_detection.prompt_cooldown_sec", category: "automation", label: "Prompt cooldown (s)", type: "number", reload: { kind: "restart", daemons: ["detector"] } },
@@ -112,6 +113,19 @@ describe("AutomationSection — meeting detection (P2-3)", () => {
     await user.click(sw);
     await vi.waitFor(() =>
       expect(updateMutate).toHaveBeenCalledWith({ key: "meeting_detection.enabled", value: false }),
+    );
+  });
+
+  it("asks to stop when the meeting ends by default, and the switch commits meeting_detection.end_prompt", async () => {
+    mount();
+    const row = screen.getByText("会议结束时提醒停止录音").closest(".row")!;
+    expect(within(row as HTMLElement).getByText(/不会自动停止/)).toBeInTheDocument();
+    const sw = within(row as HTMLElement).getByRole("switch");
+    expect(sw).toHaveAttribute("aria-checked", "true");
+    const user = userEvent.setup();
+    await user.click(sw);
+    await vi.waitFor(() =>
+      expect(updateMutate).toHaveBeenCalledWith({ key: "meeting_detection.end_prompt", value: false }),
     );
   });
 

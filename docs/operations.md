@@ -114,8 +114,15 @@ keeps them running; quitting or updating Yulu drains the services and their
 pending prompt processes. There are no additional reminder LaunchAgents to load
 manually for the DMG installation.
 
+While a meeting is being recorded, the detector also asks whether to stop once
+the meeting looks over: the meeting window it saw has closed and the other side
+has gone quiet (see [Asking whether to stop when a meeting ends](configuration.md#asking-whether-to-stop-when-a-meeting-ends)).
+`detector.log` records each question as `🏁 meeting window closed and the other
+side is quiet`, and the answer is applied only to the recording it was asked
+about.
+
 Use Settings → Meeting reminders to inspect the selected calendar, access check,
-schedule freshness, and meeting-detection toggle. Runtime status → Advanced
+schedule freshness, and meeting-detection toggles. Runtime status → Advanced
 diagnostics retains the schedule, service controls, and logs. For an installed
 App these controls reach the App-owned supervisor rather than retired user
 LaunchAgents. Restarting a stopped reminder service does not enable a disabled

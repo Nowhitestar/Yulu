@@ -186,6 +186,7 @@ export function defaultYuluConfig(): YuluConfig {
     calendars: [{ type: "macos", enabled: true, watch_calendars: [] }],
     meeting_detection: {
       enabled: true,
+      end_prompt: true,
       interval_sec: 10,
       stable_sec: 15,
       prompt_cooldown_sec: 1800,

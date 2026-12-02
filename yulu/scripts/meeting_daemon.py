@@ -16,17 +16,21 @@
   current_meeting                          输出当前正在进行的会议和弹窗主动作偏好
   prompt_action <get|set> [record|record_join]  读取/保存弹窗主动作偏好
   ask_record <title> <meeting_id>          会议开始时弹窗询问是否录制（由调度器 fire）
-  auto_stop                                录制超时弹窗询问是否停止（由调度器 fire）
+  auto_stop [--reason R] [--app A]         询问是否停止录制。R：scheduled（到预计结束时间，
+                                           调度器 fire）、silence（长时间无声，采集进程 fire）、
+                                           window_closed（会议窗口已关闭，会议检测 fire）
   stop                                     立即停止录制并生成纪要
   detect [once|daemon]                     检测当前是否处于会议/通话场景
 """
 
+import fcntl
 import json
 import os
 import signal
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -61,6 +65,10 @@ SCHEDULER_PID = IPC_DIR / ".scheduler.pid"
 MCP_TOKEN_PATH = CONFIG_DIR / "mcp-token.json"
 RECORDING_EVENTS_DIR = CONFIG_DIR / "recording-events"
 RECORDER_STATUS_LOG_PATH = LOGS_DIR / "recorder_status.log"
+STOP_PROMPT_LOCK = IPC_DIR / ".stop_prompt.lock"
+# Why Yulu asks whether to stop: the scheduled end passed, both sides have
+# been silent, or the meeting window closed while the other side went quiet.
+STOP_REASONS = ("scheduled", "silence", "window_closed")
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 DEFAULT_DURATION_MIN = 60
@@ -692,19 +700,73 @@ def _add_runtime_event(ev):
     save_schedule(data)
 
 
-def cmd_auto_stop():
+def _stop_prompt_options(args):
+    reason, app = "scheduled", ""
+    items = list(args or [])
+    index = 0
+    while index < len(items):
+        if items[index] == "--reason" and index + 1 < len(items):
+            reason = items[index + 1] if items[index + 1] in STOP_REASONS else "scheduled"
+            index += 2
+        elif items[index] == "--app" and index + 1 < len(items):
+            app = items[index + 1].strip()[:80]
+            index += 2
+        else:
+            index += 1
+    return reason, app
+
+
+@contextmanager
+def _stop_prompt_slot():
+    """Hold the one stop question that may be on screen; False if one is."""
+    STOP_PROMPT_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(STOP_PROMPT_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
+def _schedule_next_stop_prompt(rec, title):
+    # save_schedule 会顺手清理已过期 ask_stop。
+    end_at = datetime.now() + timedelta(minutes=30)
+    _add_runtime_event({
+        "id": f"recording-{rec.get('meeting_id','manual')}::ask_stop_extended",
+        "kind": "ask_stop",
+        "at": end_at.isoformat(),
+        "meeting_id": rec.get("meeting_id", ""),
+        "title": title,
+    })
+    return end_at
+
+
+def cmd_auto_stop(args=()):
+    """Ask whether to stop. Only the attendee's explicit choice stops capture."""
+    reason, app = _stop_prompt_options(args)
     rec = recording_info(load_state())
     if not rec:
         print("没有正在进行的录制")
         return
     title = rec.get("title", "")
     notify = SCRIPT_DIR / "notify.py"
-    result = subprocess.run(
-        [sys.executable, str(notify), "ask_stop", title],
-        capture_output=True, text=True,
-    )
+    with _stop_prompt_slot() as shown:
+        if not shown:
+            # Another stop question is on screen; its answer covers this one.
+            print(f"已有结束询问在显示，跳过 ({reason})")
+            if reason == "scheduled":
+                _schedule_next_stop_prompt(rec, title)
+            return
+        result = subprocess.run(
+            [sys.executable, str(notify), "ask_stop", title, reason, app],
+            capture_output=True, text=True,
+        )
     choice = result.stdout.strip()
-    print(f"Stop choice: {choice}")
+    print(f"Stop choice: {choice} ({reason})")
 
     # A persistent prompt may outlive its recording. Never apply its answer to
     # a later capture, including a new recording of the same meeting.
@@ -715,16 +777,12 @@ def cmd_auto_stop():
 
     if choice in ("停止录制", "停止"):
         _stop_and_process(stop_reason="manual")
+    elif reason == "window_closed":
+        # The meeting detector asks again if another meeting window closes.
+        print("⏭ 继续录制")
     else:
-        # 用户选继续：再延 30 分钟问一次。save_schedule 会顺手清理已过期 ask_stop。
-        end_at = datetime.now() + timedelta(minutes=30)
-        _add_runtime_event({
-            "id": f"recording-{rec.get('meeting_id','manual')}::ask_stop_extended",
-            "kind": "ask_stop",
-            "at": end_at.isoformat(),
-            "meeting_id": rec.get("meeting_id", ""),
-            "title": title,
-        })
+        # 用户选继续：再延 30 分钟问一次。
+        end_at = _schedule_next_stop_prompt(rec, title)
         print(f"⏭ 继续录制，{end_at.strftime('%H:%M')} 再次询问")
 
 
@@ -894,7 +952,7 @@ def main():
         "list": lambda: cmd_list(),
         "remove": lambda: cmd_remove(args),
         "ask_record": lambda: cmd_ask_record(args),
-        "auto_stop": lambda: cmd_auto_stop(),
+        "auto_stop": lambda: cmd_auto_stop(args),
         "stop": lambda: cmd_stop(),
         "detect": lambda: subprocess.run([
             sys.executable,

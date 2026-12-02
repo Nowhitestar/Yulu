@@ -43,13 +43,27 @@ def test_enabled_services_start_once_and_close_reaps_them(manager):
 def test_config_disables_and_reenables_optional_services(manager):
     manager.reconcile()
     old_calendar = manager.children["com.yulu.calendar"]
-    manager.config_path.write_text('{"calendars": [], "meeting_detection": {"enabled": false}}')
+    manager.config_path.write_text('{"calendars": [], "meeting_detection": {"enabled": false, "end_prompt": false}}')
     manager.reconcile()
     assert set(manager.children) == {"com.yulu.scheduler"}
     assert old_calendar.poll() is not None
     manager.config_path.write_text('{"calendars": [{"enabled": true}]}')
     manager.reconcile()
     assert set(manager.children) == set(SERVICES)
+
+
+def test_detector_keeps_running_for_either_prompt(manager):
+    # Start prompts off, end prompts on (the default): the detector still
+    # watches recordings so it can ask whether to stop.
+    manager.config_path.write_text('{"calendars": [], "meeting_detection": {"enabled": false}}')
+    manager.reconcile()
+    assert "com.yulu.detector" in manager.children
+    manager.config_path.write_text('{"calendars": [], "meeting_detection": {"enabled": true, "end_prompt": false}}')
+    manager.reconcile()
+    assert "com.yulu.detector" in manager.children
+    manager.config_path.write_text('{"calendars": [], "meeting_detection": {"enabled": false, "end_prompt": false}}')
+    manager.reconcile()
+    assert "com.yulu.detector" not in manager.children
 
 
 def test_health_and_controls_target_app_owned_children(manager):
@@ -96,7 +110,7 @@ def test_bad_config_stops_prompts_instead_of_enabling_defaults(manager):
 
 def test_owned_scheduler_fires_reminder_and_reloads_record_prompt(manager):
     """Real timer and HUP, with harmless presenters in an isolated data directory."""
-    manager.config_path.write_text('{"calendars": [], "meeting_detection": {"enabled": false}}')
+    manager.config_path.write_text('{"calendars": [], "meeting_detection": {"enabled": false, "end_prompt": false}}')
     (manager.script_dir / "scheduler_daemon.py").write_bytes((SCRIPT_DIR / "scheduler_daemon.py").read_bytes())
     (manager.script_dir / "application_paths.py").write_text(
         "from pathlib import Path\n"
