@@ -149,9 +149,11 @@ const NOTES_INSTRUCTION = [
   "Return the complete updated notes as GitHub-flavored Markdown in the requested language: zh means Simplified Chinese, en means English.",
   "Keep every point from previousNotes that is still valid, merge new points into the right section, and correct a point when the meeting corrects it. Never invent facts, names, numbers, owners, dates or decisions.",
   "Organize by what matters: decisions, action items, open questions, and the topics discussed. Use ## headings, bullet lists, and a table when there are owners, dates or options to compare.",
-  "When the meeting describes an architecture, a flow or a sequence, add a small Mermaid diagram in a ```mermaid code block. Do not add a diagram otherwise.",
+  "Write the notes as text: bullets and tables. Most notes need no diagram.",
+  "Add a Mermaid diagram in a ```mermaid code block only when the meeting works through a process with several steps and branches, a hand-off between several parties, or a structure of connected parts, in enough detail that bullets would be hard to follow. A list, a comparison, a single decision or a simple sequence of two or three steps stays as text.",
+  "Never put more than two diagrams in the whole notes, and never two for the same topic: update the existing one instead. When previousNotes has a diagram that does not meet this bar, replace it with bullets.",
   "The notes are read in a narrow, tall panel, so every diagram must read top to bottom: use `flowchart TD` (never LR, and no side-by-side subgraphs) or a `sequenceDiagram` with at most 4 participants.",
-  "Keep each diagram to at most 10 nodes with short plain labels (about 12 Chinese characters or 4 English words); put details in the bullets, not the nodes. When several topics need a diagram, draw one small diagram per topic under its heading instead of one large map.",
+  "Keep each diagram to at most 10 nodes with short plain labels (about 12 Chinese characters or 4 English words); put details in the bullets, not the nodes.",
   "Be concise: at most about 600 English words or 1200 Chinese characters. No preamble, no closing remarks, and do not wrap the whole answer in a code block.",
 ].join("\n");
 
