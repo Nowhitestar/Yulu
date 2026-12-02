@@ -62,6 +62,7 @@ describe("ConfigManager", () => {
       const cfg = new ConfigManager(path).read();
       expect(cfg.audio.silence_threshold).toBe(0.01);       // default
       expect(cfg.audio.silence_duration_sec).toBe(300);     // default
+      expect(cfg.audio.echo_cancellation).toBe(true);       // default
       expect(cfg.audio.output_dir).toBe("~/Movies/Yulu");
       expect(cfg.transcription.language).toBe("zh");
       expect(cfg.transcription.engine).toBe("local");
@@ -306,6 +307,18 @@ describe("ConfigManager", () => {
       expect(result.daemonsNeedingSighup).toEqual([]);
       const cfg = mgr.read();
       expect(cfg.audio.silence_threshold).toBe(0.02);
+    } finally { cleanup(); }
+  });
+
+  it("echo cancellation can be turned off for the next recording without a restart", () => {
+    const { mgr, cleanup } = makeCfg();
+    try {
+      expect(mgr.read().audio.echo_cancellation).toBe(true);
+      const result = mgr.update("audio.echo_cancellation", false);
+      expect(result.daemonsNeedingRestart).toEqual([]);
+      expect(result.daemonsNeedingSighup).toEqual([]);
+      expect(mgr.read().audio.echo_cancellation).toBe(false);
+      expect(() => mgr.update("audio.echo_cancellation", "off")).toThrow();
     } finally { cleanup(); }
   });
 

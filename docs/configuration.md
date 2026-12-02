@@ -110,14 +110,52 @@ runtime keys are archived and removed on Host startup.
 | `silence_duration_sec` | `300` | After this many seconds with no sound on either the microphone or system audio, Yulu asks whether to stop a meeting recording; dictation stops by itself. |
 | `half_duplex` | `true` | Prefer system audio while others speak and microphone during system silence. |
 | `archive_format` | `"aac"` | How a recording is kept once its transcript and summary are done: `"aac"` compresses it to `<stem>.m4a` (about 43 MB an hour); `"wav"` keeps the captured WAV (about 690 MB an hour). Capture is always WAV. |
+| `echo_cancellation` | `true` | Remove what the speakers played from the microphone channel while recording a meeting. `false` records the microphone as it is. See [Channel timing and echo](#channel-timing-and-echo). |
 
-`mic_device`, `output_dir`, `silence_threshold`, and `silence_duration_sec` are
-read when the next recording starts and do not require an audio-daemon restart.
+`mic_device`, `output_dir`, `silence_threshold`, `silence_duration_sec`, and
+`echo_cancellation` are read when the next recording starts and do not require
+an audio-daemon restart.
 The microphone selector is populated by the running native CoreAudio daemon;
 an empty `mic_device` keeps the current macOS default input.
 
 Native permission state is not configuration. `Yulu.app` must be allowed under
 Microphone and Screen & System Audio Recording in macOS Settings.
+
+### Channel timing and echo
+
+A meeting recording has the microphone on the left channel and system audio on
+the right. The two come from different devices, so capture places every chunk
+of audio by the time it was captured rather than by the order it arrived:
+
+- Silence in the system audio is recorded as silence. A pause on the other side
+  no longer shifts what follows against the microphone.
+- A device that runs at another sample rate (44.1 kHz, a Bluetooth headset's
+  16 or 24 kHz) is converted to 48 kHz, and a device whose clock runs slightly
+  fast or slow is corrected a little at a time, without a click.
+- A source that stops delivering (a microphone that is unplugged, system audio
+  that stalls) is filled with silence for as long as it is gone.
+
+Without headphones, the microphone also hears the speakers, so the other side
+is in both channels. With `echo_cancellation` on (the default), capture uses
+the system channel to remove that sound from the microphone channel:
+
+- It only ever subtracts a filtered copy of the system audio, so it cannot
+  change your own voice.
+- A new estimate of the room is used only after it has cancelled clearly
+  better on audio it was not fitted to. While both sides talk, the last proven
+  estimate stays in use. With headphones, nothing is proven and the microphone
+  is recorded unchanged.
+- It needs a few seconds of the other side talking alone before it starts, and
+  it removes most of the echo, not every trace: speakers that distort at high
+  volume leave some behind. Headphones remain the cleanest recording.
+- Speakers with a long delay (some Bluetooth and AirPlay speakers, beyond about
+  a quarter of a second) are outside what it can model; the recording is then
+  the same as with the setting off.
+
+Dictation records the microphone only and is not affected. The capture log
+(`audio_daemon.log`) ends each meeting recording with a
+`Capture timeline: …` line that shows whether echo cancellation ran, how many
+estimates it adopted, and how often a source had to be re-placed.
 
 ### Recording audio storage
 

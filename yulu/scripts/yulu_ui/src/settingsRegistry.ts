@@ -100,6 +100,7 @@ export const SETTINGS: SettingDef[] = [
   { path: "audio.silence_threshold",     category: "audio", label: "静音阈值",     type: "number",  validate: z.number().min(0).max(1),    reload: R.none },
   { path: "audio.silence_duration_sec",  category: "audio", label: "静音时长(秒)", type: "number", validate: z.number().min(1).max(3600),   reload: R.none },
   { path: "audio.archive_format",        category: "audio", label: "录音保存格式", type: "select",  validate: z.enum(["aac", "wav"]),      reload: R.none },
+  { path: "audio.echo_cancellation",     category: "audio", label: "回声消除",     type: "toggle",  validate: z.boolean(),                 reload: R.none },
   { path: "audio.backend",               category: "audio", label: "音频后端",     type: "select",  validate: z.enum(["daemon"]),          reload: R.restart("audiodaemon"), danger: true }, // 切换采集后端:可能中断录音
   { path: "transcription.language",      category: "transcription", label: "语言",   type: "select", validate: z.enum(["zh", "en", "ja", "auto"]), reload: R.none },
   { path: "transcription.engine",        category: "transcription", label: "音频转写引擎", type: "select", validate: z.enum(["local", "xai"]), reload: R.none },

@@ -1,8 +1,8 @@
 // Yulu audio_daemon: AVAudioEngine mic + ScreenCaptureKit sys, source-separated stereo WAV.
 // 替代 BlackHole + SoX 的方案。
 //
-// 编译:
-//   swiftc -o audio_daemon audio_daemon.swift \
+// 编译 (-O: the capture timeline and echo canceller are plain Swift loops):
+//   swiftc -O -o audio_daemon audio_daemon.swift \
 //     -framework Cocoa -framework ScreenCaptureKit \
 //     -framework AVFoundation -framework CoreMedia -framework CoreAudio
 
@@ -115,6 +115,18 @@ let DEFAULT_SILENCE_THRESHOLD: Float = 0.01
 let DEFAULT_SILENCE_SEC: TimeInterval = 300
 let SAMPLE_RATE: UInt32 = 48000
 let DEFAULT_MIC_GAIN: Float = 2.4
+
+/// Seconds on the host clock, the time base every capture timestamp shares
+/// (AVAudioTime.hostTime, AudioTimeStamp.mHostTime, the CoreMedia host clock).
+let HOST_CLOCK_SECONDS_PER_TICK: Double = {
+    var info = mach_timebase_info_data_t()
+    mach_timebase_info(&info)
+    return info.denom == 0 ? 1e-9 : Double(info.numer) / Double(info.denom) / 1_000_000_000
+}()
+
+func hostClockSeconds(ticks: UInt64 = mach_absolute_time()) -> Double {
+    Double(ticks) * HOST_CLOCK_SECONDS_PER_TICK
+}
 
 var SYS_READY = false
 // Access is observed by an actual probe/capture attempt. Intentionally skipping
@@ -667,6 +679,1199 @@ func micSamplesForRecording(_ samples: [Float], gain: Float, meetingState: Meeti
     return samples.map { Int16(max(-1.0, min(1.0, $0 * gain)) * Float(Int16.max)) }
 }
 
+// ─── BEGIN capture-dsp ───────────────────────────────
+//
+// Everything between the BEGIN and END markers uses Foundation only, so
+// tests/test_capture_dsp.py can compile and run it without Apple frameworks.
+//
+// Why this exists: the microphone and the system audio arrive from two
+// independent devices. Pairing them by arrival order let the two channels
+// slide apart by up to a second, and whatever the speakers played was also
+// recorded by the microphone, so the other side was heard twice. The timeline
+// below places every sample by the time it was captured, and the echo
+// canceller removes the speakers' sound from the microphone channel.
+
+let CAPTURE_RATE: Double = 48000
+
+private func allocateFloats(_ count: Int) -> UnsafeMutablePointer<Float> {
+    let pointer = UnsafeMutablePointer<Float>.allocate(capacity: count)
+    pointer.initialize(repeating: 0, count: count)
+    return pointer
+}
+
+private let FLOAT_STRIDE = MemoryLayout<Float>.stride
+
+private func zeroFloats(_ pointer: UnsafeMutablePointer<Float>, _ count: Int) {
+    memset(pointer, 0, count * FLOAT_STRIDE)
+}
+
+/// In-place complex FFT (radix 2) over caller-owned storage.
+final class RadixTwoFFT {
+    let size: Int
+    private let cosines: UnsafeMutablePointer<Float>
+    private let sines: UnsafeMutablePointer<Float>
+    private let reversed: UnsafeMutablePointer<Int32>
+
+    init(size: Int) {
+        precondition(size >= 2 && size & (size - 1) == 0, "FFT size must be a power of two")
+        self.size = size
+        cosines = allocateFloats(size / 2)
+        sines = allocateFloats(size / 2)
+        reversed = UnsafeMutablePointer<Int32>.allocate(capacity: size)
+        var index = 0
+        while index < size / 2 {
+            let angle = 2.0 * Double.pi * Double(index) / Double(size)
+            cosines[index] = Float(cos(angle))
+            sines[index] = Float(sin(angle))
+            index += 1
+        }
+        var bits = 0
+        while (1 << bits) < size { bits += 1 }
+        index = 0
+        while index < size {
+            var value = index
+            var mirrored = 0
+            var bit = 0
+            while bit < bits {
+                mirrored = (mirrored << 1) | (value & 1)
+                value >>= 1
+                bit += 1
+            }
+            reversed[index] = Int32(mirrored)
+            index += 1
+        }
+    }
+
+    deinit {
+        cosines.deallocate()
+        sines.deallocate()
+        reversed.deallocate()
+    }
+
+    /// Unscaled transform; `inverse` uses the conjugate kernel.
+    func transform(_ re: UnsafeMutablePointer<Float>, _ im: UnsafeMutablePointer<Float>, inverse: Bool) {
+        let count = size
+        var index = 0
+        while index < count {
+            let other = Int(reversed[index])
+            if other > index {
+                let r = re[index]; re[index] = re[other]; re[other] = r
+                let i = im[index]; im[index] = im[other]; im[other] = i
+            }
+            index += 1
+        }
+        let sign: Float = inverse ? 1 : -1
+        var half = 1
+        var stride = count / 2
+        while half < count {
+            var start = 0
+            while start < count {
+                var offset = 0
+                var twiddle = 0
+                while offset < half {
+                    let wr = cosines[twiddle]
+                    let wi = sign * sines[twiddle]
+                    let a = start + offset
+                    let b = a + half
+                    let xr = re[b] * wr - im[b] * wi
+                    let xi = re[b] * wi + im[b] * wr
+                    re[b] = re[a] - xr
+                    im[b] = im[a] - xi
+                    re[a] += xr
+                    im[a] += xi
+                    offset += 1
+                    twiddle += stride
+                }
+                start += half * 2
+            }
+            half *= 2
+            stride /= 2
+        }
+    }
+}
+
+/// Removes what the speakers played (`far`, the system channel) from the
+/// microphone (`near`). It is linear on purpose: it can only subtract a
+/// filtered copy of the system channel, so it cannot alter the attendee's own
+/// voice. A second filter runs ahead of the one used for the output and is
+/// only adopted once it demonstrably cancels better (two-path control), which
+/// keeps the output stable while both sides talk.
+///
+/// The structure is the multidelay block frequency-domain filter with the
+/// learning-rate control described by J.-M. Valin, "On Adjusting the Learning
+/// Rate in Frequency Domain Echo Cancellation With Double-Talk" (2007).
+/// Samples are in 16-bit scale.
+final class EchoCanceller {
+    let frame: Int
+    let partitions: Int
+    private let window: Int
+    private let bins: Int
+    private let fft: RadixTwoFFT
+    private let spectrumAverage: Float
+    private let beta0: Float
+    private let betaMax: Float
+
+    private let reference: UnsafeMutablePointer<Float>       // last `window` far samples
+    private let xRe: UnsafeMutablePointer<Float>             // (partitions + 1) spectra, newest first
+    private let xIm: UnsafeMutablePointer<Float>
+    private let wRe: UnsafeMutablePointer<Float>             // adapting filter
+    private let wIm: UnsafeMutablePointer<Float>
+    private let fRe: UnsafeMutablePointer<Float>             // filter used for the output
+    private let fIm: UnsafeMutablePointer<Float>
+    private let cRe: UnsafeMutablePointer<Float>             // snapshot of the adapting filter on trial
+    private let cIm: UnsafeMutablePointer<Float>
+    private let eRe: UnsafeMutablePointer<Float>             // error spectrum of the adapting filter
+    private let eIm: UnsafeMutablePointer<Float>
+    private let tRe: UnsafeMutablePointer<Float>
+    private let tIm: UnsafeMutablePointer<Float>
+    private let power: UnsafeMutablePointer<Float>
+    private let stepSize: UnsafeMutablePointer<Float>
+    private let errorAverage: UnsafeMutablePointer<Float>
+    private let echoAverage: UnsafeMutablePointer<Float>
+    private let errorPower: UnsafeMutablePointer<Float>
+    private let echoPower: UnsafeMutablePointer<Float>
+    private let referencePower: UnsafeMutablePointer<Float>
+    private let proportion: UnsafeMutablePointer<Float>
+    private let hann: UnsafeMutablePointer<Float>
+    private let scratchRe: UnsafeMutablePointer<Float>
+    private let scratchIm: UnsafeMutablePointer<Float>
+    private let outputEcho: UnsafeMutablePointer<Float>      // estimate from the output filter
+    private let adaptingEcho: UnsafeMutablePointer<Float>    // estimate from the adapting filter
+    private let candidateEcho: UnsafeMutablePointer<Float>   // estimate from the snapshot on trial
+    private let adaptingError: UnsafeMutablePointer<Float>
+    private let owned: [UnsafeMutablePointer<Float>]
+
+    private var averageGain1: Float = 0
+    private var averageGain2: Float = 0
+    private var varianceGain1: Float = 0
+    private var varianceGain2: Float = 0
+    private var errorEchoCorrelation: Float = 1
+    private var echoVariation: Float = 1
+    private var adaptationSum: Float = 0
+    private var adapted = false
+    private var saturated = 0
+    private var failing = 0
+    private var blocks = 0
+    private var echoGain: Float = 1
+    private var farHold = 0
+    private var hasCandidate = false
+    private var outputFilterEmpty = true
+    private var pending = Change.none
+    private var confirmed = false
+    private var unhelpfulTrials = 0
+    private var restartAdapting = false
+    private var trialBlocks = 0
+    private var trialCandidateError: Float = 0
+    private var trialOutputError: Float = 0
+    private var trialNearEnergy: Float = 0
+
+    private enum Change { case none, adopt, drop }
+    /// Blocks with far-end sound in one trial of a snapshot (about half a
+    /// second). A snapshot has to pass two trials in a row before it is used.
+    static let trialLength = 24
+    /// How often the filters had to be cleared because they stopped helping.
+    private(set) var resets = 0
+    /// How often a trial put a better filter in charge of the output.
+    private(set) var adoptions = 0
+
+    init(frame: Int = 1024, partitions: Int = 12, sampleRate: Double = CAPTURE_RATE) {
+        precondition(frame >= 2 && frame & (frame - 1) == 0 && partitions >= 1)
+        self.frame = frame
+        self.partitions = partitions
+        window = frame * 2
+        bins = frame + 1
+        fft = RadixTwoFFT(size: frame * 2)
+        spectrumAverage = Float(Double(frame) / sampleRate)
+        beta0 = Float(2.0 * Double(frame) / sampleRate)
+        betaMax = Float(0.5 * Double(frame) / sampleRate)
+
+        reference = allocateFloats(window)
+        xRe = allocateFloats((partitions + 1) * bins)
+        xIm = allocateFloats((partitions + 1) * bins)
+        wRe = allocateFloats(partitions * bins)
+        wIm = allocateFloats(partitions * bins)
+        fRe = allocateFloats(partitions * bins)
+        fIm = allocateFloats(partitions * bins)
+        cRe = allocateFloats(partitions * bins)
+        cIm = allocateFloats(partitions * bins)
+        eRe = allocateFloats(bins)
+        eIm = allocateFloats(bins)
+        tRe = allocateFloats(bins)
+        tIm = allocateFloats(bins)
+        power = allocateFloats(bins)
+        stepSize = allocateFloats(bins)
+        errorAverage = allocateFloats(bins)
+        echoAverage = allocateFloats(bins)
+        errorPower = allocateFloats(bins)
+        echoPower = allocateFloats(bins)
+        referencePower = allocateFloats(bins)
+        proportion = allocateFloats(partitions)
+        hann = allocateFloats(window)
+        scratchRe = allocateFloats(window)
+        scratchIm = allocateFloats(window)
+        outputEcho = allocateFloats(frame)
+        adaptingEcho = allocateFloats(frame)
+        candidateEcho = allocateFloats(frame)
+        adaptingError = allocateFloats(frame)
+        owned = [
+            reference, xRe, xIm, wRe, wIm, fRe, fIm, cRe, cIm, eRe, eIm, tRe, tIm, power, stepSize,
+            errorAverage, echoAverage, errorPower, echoPower, referencePower, proportion,
+            hann, scratchRe, scratchIm, outputEcho, adaptingEcho, candidateEcho, adaptingError,
+        ]
+        var index = 0
+        while index < window {
+            let angle: Double = 2.0 * Double.pi * Double(index) / Double(window)
+            hann[index] = Float(0.5 - 0.5 * cos(angle))
+            index += 1
+        }
+        resetProportions()
+    }
+
+    deinit {
+        for pointer in owned { pointer.deallocate() }
+    }
+
+    /// The early part of an echo carries most of its energy, so it starts with
+    /// a larger share of the adaptation.
+    private func resetProportions() {
+        let decay = Float(exp(-2.4 / Double(partitions)))
+        var sum: Float = 0
+        var value: Float = 0.7
+        var index = 0
+        while index < partitions {
+            proportion[index] = value
+            sum += value
+            value *= decay
+            index += 1
+        }
+        index = 0
+        while index < partitions {
+            proportion[index] = 0.8 * proportion[index] / sum
+            index += 1
+        }
+    }
+
+    private func clearFilters() {
+        let zeroed: [(UnsafeMutablePointer<Float>, Int)] = [
+            (reference, window), (xRe, (partitions + 1) * bins), (xIm, (partitions + 1) * bins),
+            (wRe, partitions * bins), (wIm, partitions * bins), (fRe, partitions * bins), (fIm, partitions * bins),
+            (cRe, partitions * bins), (cIm, partitions * bins),
+            (eRe, bins), (eIm, bins), (power, bins), (stepSize, bins),
+            (errorAverage, bins), (echoAverage, bins),
+        ]
+        for (pointer, count) in zeroed { zeroFloats(pointer, count) }
+        averageGain1 = 0; averageGain2 = 0; varianceGain1 = 0; varianceGain2 = 0
+        errorEchoCorrelation = 1; echoVariation = 1
+        adaptationSum = 0; adapted = false; saturated = 0; failing = 0; blocks = 0
+        echoGain = 1
+        farHold = 0; hasCandidate = false; outputFilterEmpty = true; pending = .none
+        confirmed = false; unhelpfulTrials = 0; restartAdapting = false
+        resetProportions()
+    }
+
+    /// The room changed so much that the filter in use became harmful.
+    /// Unlearning it is slower than starting over, so the adapting filter
+    /// starts over; the reference history and its power estimate stay.
+    private func restartAdaptingFilter() {
+        zeroFloats(wRe, partitions * bins)
+        zeroFloats(wIm, partitions * bins)
+        zeroFloats(eRe, bins)
+        zeroFloats(eIm, bins)
+        zeroFloats(stepSize, bins)
+        zeroFloats(errorAverage, bins)
+        zeroFloats(echoAverage, bins)
+        averageGain1 = 0; averageGain2 = 0; varianceGain1 = 0; varianceGain2 = 0
+        errorEchoCorrelation = 1; echoVariation = 1
+        adaptationSum = 0; adapted = false
+        resetProportions()
+    }
+
+    /// Real signal (`window` samples) → half spectrum scaled by 1/window.
+    private func forward(_ time: UnsafePointer<Float>, _ re: UnsafeMutablePointer<Float>, _ im: UnsafeMutablePointer<Float>) {
+        memcpy(scratchRe, time, window * FLOAT_STRIDE)
+        zeroFloats(scratchIm, window)
+        fft.transform(scratchRe, scratchIm, inverse: false)
+        let scale = 1 / Float(window)
+        var bin = 0
+        while bin < bins {
+            re[bin] = scratchRe[bin] * scale
+            im[bin] = scratchIm[bin] * scale
+            bin += 1
+        }
+    }
+
+    /// Half spectrum → real signal left in `scratchRe`.
+    private func inverse(_ re: UnsafePointer<Float>, _ im: UnsafePointer<Float>) {
+        var bin = 0
+        while bin < bins {
+            scratchRe[bin] = re[bin]
+            scratchIm[bin] = im[bin]
+            bin += 1
+        }
+        bin = 1
+        while bin < frame {
+            scratchRe[window - bin] = re[bin]
+            scratchIm[window - bin] = -im[bin]
+            bin += 1
+        }
+        scratchIm[0] = 0
+        scratchIm[frame] = 0
+        fft.transform(scratchRe, scratchIm, inverse: true)
+    }
+
+    /// Echo the filter predicts for the newest `frame` reference samples.
+    private func predict(_ filterRe: UnsafePointer<Float>, _ filterIm: UnsafePointer<Float>, into echo: UnsafeMutablePointer<Float>) {
+        zeroFloats(tRe, bins)
+        zeroFloats(tIm, bins)
+        var partition = 0
+        while partition < partitions {
+            let hr = filterRe + partition * bins
+            let hi = filterIm + partition * bins
+            let sr = xRe + partition * bins
+            let si = xIm + partition * bins
+            var bin = 0
+            while bin < bins {
+                tRe[bin] += hr[bin] * sr[bin] - hi[bin] * si[bin]
+                tIm[bin] += hr[bin] * si[bin] + hi[bin] * sr[bin]
+                bin += 1
+            }
+            partition += 1
+        }
+        inverse(tRe, tIm)
+        memcpy(echo, scratchRe + frame, frame * FLOAT_STRIDE)
+    }
+
+    private func adjustProportions() {
+        var largest: Float = 1
+        var partition = 0
+        while partition < partitions {
+            let hr = wRe + partition * bins
+            let hi = wIm + partition * bins
+            var energy: Float = 1
+            var bin = 0
+            while bin < bins {
+                energy += hr[bin] * hr[bin] + hi[bin] * hi[bin]
+                bin += 1
+            }
+            proportion[partition] = energy.squareRoot()
+            if proportion[partition] > largest { largest = proportion[partition] }
+            partition += 1
+        }
+        var sum: Float = 1
+        partition = 0
+        while partition < partitions {
+            proportion[partition] += 0.1 * largest
+            sum += proportion[partition]
+            partition += 1
+        }
+        partition = 0
+        while partition < partitions {
+            proportion[partition] = 0.99 * proportion[partition] / sum
+            partition += 1
+        }
+    }
+
+    /// Process one block of `frame` samples. `out` may alias `near`.
+    func process(far: UnsafePointer<Float>, near: UnsafePointer<Float>, out: UnsafeMutablePointer<Float>) {
+        let count = frame
+        blocks += 1
+
+        memmove(reference, reference + count, count * FLOAT_STRIDE)
+        memcpy(reference + count, far, count * FLOAT_STRIDE)
+        memmove(xRe + bins, xRe, partitions * bins * FLOAT_STRIDE)
+        memmove(xIm + bins, xIm, partitions * bins * FLOAT_STRIDE)
+        forward(reference, xRe, xIm)
+
+        var farEnergy: Float = 0
+        var nearEnergy: Float = 0
+        var clipped = false
+        var index = 0
+        while index < count {
+            farEnergy += far[index] * far[index]
+            nearEnergy += near[index] * near[index]
+            if near[index] >= 32000 || near[index] <= -32000 { clipped = true }
+            index += 1
+        }
+        var bin = 0
+        while bin < bins {
+            referencePower[bin] = xRe[bin] * xRe[bin] + xIm[bin] * xIm[bin]
+            bin += 1
+        }
+
+        if farEnergy > Float(window) * 1000 {
+            farHold = partitions
+        } else if farHold > 0 {
+            farHold -= 1
+        }
+
+        // What the output filter leaves behind. A change decided on the
+        // previous block is faded in over this one.
+        predict(fRe, fIm, into: outputEcho)
+        if hasCandidate { predict(cRe, cIm, into: candidateEcho) }
+        let changing = pending != .none
+        if pending == .adopt {
+            index = 0
+            while index < count {
+                outputEcho[index] = hann[index + count] * outputEcho[index] + hann[index] * candidateEcho[index]
+                index += 1
+            }
+            memcpy(fRe, cRe, partitions * bins * FLOAT_STRIDE)
+            memcpy(fIm, cIm, partitions * bins * FLOAT_STRIDE)
+            outputFilterEmpty = false
+            unhelpfulTrials = 0
+            hasCandidate = false
+        } else if pending == .drop {
+            index = 0
+            while index < count {
+                outputEcho[index] *= hann[index + count]
+                index += 1
+            }
+            zeroFloats(fRe, partitions * bins)
+            zeroFloats(fIm, partitions * bins)
+            outputFilterEmpty = true
+            hasCandidate = false
+            if restartAdapting { restartAdaptingFilter() }
+            restartAdapting = false
+        }
+        pending = .none
+        var outputError: Float = 0
+        index = 0
+        while index < count {
+            let error = near[index] - outputEcho[index]
+            outputError += error * error
+            index += 1
+        }
+
+        // Move the adapting filter along the previous block's error.
+        if adapted { adjustProportions() }
+        if clipped && saturated == 0 { saturated = partitions + 1 }
+        if saturated == 0 {
+            var partition = 0
+            while partition < partitions {
+                let share = proportion[partition]
+                let sr = xRe + (partition + 1) * bins
+                let si = xIm + (partition + 1) * bins
+                let hr = wRe + partition * bins
+                let hi = wIm + partition * bins
+                bin = 0
+                while bin < bins {
+                    let gain = stepSize[bin] * share
+                    hr[bin] += gain * (sr[bin] * eRe[bin] + si[bin] * eIm[bin])
+                    hi[bin] += gain * (sr[bin] * eIm[bin] - si[bin] * eRe[bin])
+                    bin += 1
+                }
+                partition += 1
+            }
+        } else {
+            saturated -= 1
+        }
+
+        // Keep each partition a causal filter of `frame` taps; the first
+        // partition every block, the others in rotation.
+        var partition = 0
+        while partition < partitions {
+            if partition == 0 || (partitions > 1 && blocks % (partitions - 1) == partition - 1) {
+                inverse(wRe + partition * bins, wIm + partition * bins)
+                zeroFloats(scratchRe + count, count)
+                zeroFloats(scratchIm, window)
+                fft.transform(scratchRe, scratchIm, inverse: false)
+                let scale = 1 / Float(window)
+                let hr = wRe + partition * bins
+                let hi = wIm + partition * bins
+                bin = 0
+                while bin < bins {
+                    hr[bin] = scratchRe[bin] * scale
+                    hi[bin] = scratchIm[bin] * scale
+                    bin += 1
+                }
+            }
+            partition += 1
+        }
+
+        predict(wRe, wIm, into: adaptingEcho)
+        var adaptingErrorEnergy: Float = 0
+        var filterDistance: Float = 10
+        index = 0
+        while index < count {
+            let error = near[index] - adaptingEcho[index]
+            adaptingError[index] = error
+            adaptingErrorEnergy += error * error
+            let distance = outputEcho[index] - adaptingEcho[index]
+            filterDistance += distance * distance
+            index += 1
+        }
+
+        // The adapting filter may wander while the attendee talks. When it is
+        // reliably worse than a filter already in use, it restarts from that
+        // one. With nothing in use yet it is left to find the echo path.
+        let gainNow = outputError - adaptingErrorEnergy
+        averageGain1 = 0.6 * averageGain1 + 0.4 * gainNow
+        averageGain2 = 0.85 * averageGain2 + 0.15 * gainNow
+        let spread: Float = outputError * filterDistance
+        varianceGain1 = 0.36 * varianceGain1 + 0.16 * spread
+        varianceGain2 = 0.7225 * varianceGain2 + 0.0225 * spread
+        let worseNow: Bool = -gainNow * abs(gainNow) > 4 * spread
+        let worseShort: Bool = -averageGain1 * abs(averageGain1) > 4 * varianceGain1
+        let worseLong: Bool = -averageGain2 * abs(averageGain2) > 4 * varianceGain2
+        if !outputFilterEmpty && (worseNow || worseShort || worseLong) {
+            memcpy(wRe, fRe, partitions * bins * FLOAT_STRIDE)
+            memcpy(wIm, fIm, partitions * bins * FLOAT_STRIDE)
+            index = 0
+            while index < count {
+                adaptingEcho[index] = outputEcho[index]
+                adaptingError[index] = near[index] - outputEcho[index]
+                index += 1
+            }
+            adaptingErrorEnergy = outputError
+            averageGain1 = 0; averageGain2 = 0; varianceGain1 = 0; varianceGain2 = 0
+        }
+
+        // The output filter only ever changes to a snapshot of the adapting
+        // filter that was frozen and then, twice in a row, cancelled clearly
+        // better on sound it had not been fitted to. A filter fitted to the
+        // attendee's own voice does not pass, so it never reaches the
+        // recording. A filter in use that stops helping is taken out again.
+        if hasCandidate && !changing {
+            if farHold > 0 {
+                var candidateError: Float = 0
+                index = 0
+                while index < count {
+                    let error = near[index] - candidateEcho[index]
+                    candidateError += error * error
+                    index += 1
+                }
+                trialCandidateError += candidateError
+                trialOutputError += outputError
+                trialNearEnergy += nearEnergy
+                trialBlocks += 1
+            }
+            if trialBlocks >= EchoCanceller.trialLength {
+                let passed = trialCandidateError < 0.8 * trialOutputError
+                    && trialCandidateError < 0.8 * trialNearEnergy
+                if passed && confirmed {
+                    pending = .adopt
+                    adoptions += 1
+                    confirmed = false
+                } else if passed {
+                    confirmed = true
+                    trialBlocks = 0; trialCandidateError = 0; trialOutputError = 0; trialNearEnergy = 0
+                } else {
+                    // While the attendee talks over a quiet echo a good filter
+                    // can look useless for a moment, so only clear harm, or
+                    // four trials in a row without any gain, takes it out.
+                    unhelpfulTrials = trialOutputError > trialNearEnergy ? unhelpfulTrials + 1 : 0
+                    if !outputFilterEmpty
+                        && (trialOutputError > 1.05 * trialNearEnergy || unhelpfulTrials >= 4) {
+                        pending = .drop
+                        restartAdapting = trialOutputError > 1.5 * trialNearEnergy
+                        unhelpfulTrials = 0
+                    }
+                    hasCandidate = false
+                    confirmed = false
+                }
+            }
+        }
+        if !hasCandidate && pending == .none {
+            memcpy(cRe, wRe, partitions * bins * FLOAT_STRIDE)
+            memcpy(cIm, wIm, partitions * bins * FLOAT_STRIDE)
+            hasCandidate = true
+            confirmed = false
+            trialBlocks = 0; trialCandidateError = 0; trialOutputError = 0; trialNearEnergy = 0
+        }
+
+        var errorEchoProduct: Float = 0
+        var echoEnergy: Float = 0
+        index = 0
+        while index < count {
+            errorEchoProduct += adaptingError[index] * adaptingEcho[index]
+            echoEnergy += adaptingEcho[index] * adaptingEcho[index]
+            index += 1
+        }
+
+        // Output: the microphone minus the estimate. If subtracting would make
+        // the block clearly louder (the echo path just changed), fade the
+        // estimate out instead of adding echo.
+        var resultEnergy: Float = 0
+        index = 0
+        while index < count {
+            let result = near[index] - outputEcho[index]
+            resultEnergy += result * result
+            index += 1
+        }
+        let sane = resultEnergy.isFinite && echoEnergy.isFinite && farEnergy.isFinite && adaptingErrorEnergy.isFinite
+        let targetGain: Float = (!sane || resultEnergy > 2 * nearEnergy + 1) ? 0 : 1
+        let startGain = echoGain
+        index = 0
+        while index < count {
+            let gain = startGain + (targetGain - startGain) * hann[index]
+            let echo = sane ? outputEcho[index] : 0
+            out[index] = near[index] - gain * echo
+            index += 1
+        }
+        echoGain = targetGain
+
+        if !sane {
+            failing += 50
+        } else if outputError > nearEnergy + Float(window) * 10000 {
+            failing += 1
+        } else {
+            failing = 0
+        }
+        if failing >= 50 {
+            resets += 1
+            clearFilters()
+            return
+        }
+
+        // Error and echo of the adapting filter, zero-padded in front.
+        zeroFloats(scratchRe, count)
+        memcpy(scratchRe + count, adaptingError, count * FLOAT_STRIDE)
+        forwardInPlace(eRe, eIm)
+        zeroFloats(scratchRe, count)
+        memcpy(scratchRe + count, adaptingEcho, count * FLOAT_STRIDE)
+        forwardInPlace(tRe, tIm)
+        bin = 0
+        while bin < bins {
+            errorPower[bin] = eRe[bin] * eRe[bin] + eIm[bin] * eIm[bin]
+            echoPower[bin] = tRe[bin] * tRe[bin] + tIm[bin] * tIm[bin]
+            bin += 1
+        }
+
+        let floorEnergy = max(adaptingErrorEnergy, Float(window) * 100)
+        let smoothing: Float = 0.35 / Float(partitions)
+        bin = 0
+        while bin < bins {
+            power[bin] = (1 - smoothing) * power[bin] + 1 + smoothing * referencePower[bin]
+            bin += 1
+        }
+
+        // How much of the remaining error still follows the echo estimate.
+        var correlation: Float = 1
+        var variation: Float = 1
+        bin = 0
+        while bin < bins {
+            let errorChange = errorPower[bin] - errorAverage[bin]
+            let echoChange = echoPower[bin] - echoAverage[bin]
+            correlation += errorChange * echoChange
+            variation += echoChange * echoChange
+            errorAverage[bin] = (1 - spectrumAverage) * errorAverage[bin] + spectrumAverage * errorPower[bin]
+            echoAverage[bin] = (1 - spectrumAverage) * echoAverage[bin] + spectrumAverage * echoPower[bin]
+            bin += 1
+        }
+        variation = variation.squareRoot()
+        correlation /= variation
+        var weight = beta0 * echoEnergy
+        if weight > betaMax * floorEnergy { weight = betaMax * floorEnergy }
+        let alpha = weight / floorEnergy
+        errorEchoCorrelation = (1 - alpha) * errorEchoCorrelation + alpha * correlation
+        echoVariation = (1 - alpha) * echoVariation + alpha * variation
+        if echoVariation < 1 { echoVariation = 1 }
+        if errorEchoCorrelation < 0.005 * echoVariation { errorEchoCorrelation = 0.005 * echoVariation }
+        if errorEchoCorrelation > echoVariation { errorEchoCorrelation = echoVariation }
+        let leak = errorEchoCorrelation / echoVariation
+
+        var residualRatio = (0.0001 * farEnergy + 3 * leak * echoEnergy) / floorEnergy
+        let lowerBound = errorEchoProduct * errorEchoProduct / (1 + floorEnergy * echoEnergy)
+        if residualRatio < lowerBound { residualRatio = lowerBound }
+        if residualRatio > 0.5 { residualRatio = 0.5 }
+
+        if !adapted && adaptationSum > Float(partitions) && leak > 0.03 { adapted = true }
+        if adapted {
+            bin = 0
+            while bin < bins {
+                var residual = leak * echoPower[bin]
+                let error = errorPower[bin] + 1
+                if residual > 0.5 * error { residual = 0.5 * error }
+                residual = 0.7 * residual + 0.3 * residualRatio * error
+                stepSize[bin] = residual / (error * (power[bin] + 10))
+                bin += 1
+            }
+        } else {
+            var rate: Float = 0
+            if farEnergy > Float(window) * 1000 {
+                var bounded = 0.25 * farEnergy
+                if bounded > 0.25 * floorEnergy { bounded = 0.25 * floorEnergy }
+                rate = bounded / floorEnergy
+            }
+            bin = 0
+            while bin < bins {
+                stepSize[bin] = rate / (power[bin] + 10)
+                bin += 1
+            }
+            adaptationSum += rate
+        }
+    }
+
+    /// `scratchRe` holds `window` real samples → half spectrum scaled by 1/window.
+    private func forwardInPlace(_ re: UnsafeMutablePointer<Float>, _ im: UnsafeMutablePointer<Float>) {
+        zeroFloats(scratchIm, window)
+        fft.transform(scratchRe, scratchIm, inverse: false)
+        let scale = 1 / Float(window)
+        var bin = 0
+        while bin < bins {
+            re[bin] = scratchRe[bin] * scale
+            im[bin] = scratchIm[bin] * scale
+            bin += 1
+        }
+    }
+}
+
+/// Streaming windowed-sinc resampler to `CAPTURE_RATE`. `trim` stretches (+) or
+/// compresses (−) the stream by a few hundred parts per million so a device
+/// whose clock runs fast or slow stays on the shared timeline without a click.
+final class StreamResampler {
+    static let phases = 256
+    let inputRate: Double
+    let outputRate: Double
+    var trim: Double = 0
+    private let half: Int
+    private let taps: Int
+    private var table: [Float]
+    private var history: [Float]
+    private var position: Double
+
+    init(inputRate: Double, outputRate: Double = CAPTURE_RATE) {
+        self.inputRate = inputRate
+        self.outputRate = outputRate
+        // Downsampling widens the kernel so it also removes what would alias.
+        let scale = max(1.0, inputRate / outputRate)
+        half = Int((16.0 * scale).rounded(.up))
+        taps = half * 2
+        table = [Float](repeating: 0, count: (StreamResampler.phases + 1) * taps)
+        for phase in 0...StreamResampler.phases {
+            let fraction = Double(phase) / Double(StreamResampler.phases)
+            var row = [Double](repeating: 0, count: taps)
+            var sum = 0.0
+            for tap in 0..<taps {
+                let offset = Double(tap - half + 1) - fraction
+                let scaled = offset / scale
+                let sinc = abs(scaled) < 1e-9 ? 1.0 : sin(Double.pi * scaled) / (Double.pi * scaled)
+                let reach = offset / Double(half)
+                // Blackman-Harris window
+                var shape: Double = 0
+                if abs(reach) < 1 {
+                    let turn: Double = Double.pi * reach
+                    shape = 0.35875 + 0.48829 * cos(turn)
+                    shape += 0.14128 * cos(2 * turn)
+                    shape += 0.01168 * cos(3 * turn)
+                }
+                row[tap] = sinc * shape
+                sum += row[tap]
+            }
+            for tap in 0..<taps { table[phase * taps + tap] = Float(row[tap] / sum) }
+        }
+        history = [Float](repeating: 0, count: half - 1)
+        position = Double(half - 1)
+    }
+
+    /// Input samples already fed that the next output frame still lies before.
+    var pendingInput: Double { Double(history.count) - position }
+
+    func feed(_ input: UnsafeBufferPointer<Float>, into output: inout [Float]) {
+        history.append(contentsOf: input)
+        let step = (inputRate / outputRate) / (1 + trim)
+        let exact = inputRate == outputRate && trim == 0
+        let limit = history.count - half
+        var position = self.position
+        history.withUnsafeBufferPointer { samples in
+            table.withUnsafeBufferPointer { kernel in
+                while true {
+                    let base = Int(position.rounded(.down))
+                    if base >= limit { break }
+                    let fraction = position - Double(base)
+                    if exact && fraction == 0 {
+                        output.append(samples[base])
+                    } else {
+                        let scaled = fraction * Double(StreamResampler.phases)
+                        let phase = min(Int(scaled), StreamResampler.phases - 1)
+                        let blend = Float(scaled - Double(phase))
+                        let first = base - half + 1
+                        let rowA = phase * taps
+                        let rowB = rowA + taps
+                        var sumA: Float = 0
+                        var sumB: Float = 0
+                        var tap = 0
+                        while tap < taps {
+                            let sample = samples[first + tap]
+                            sumA += sample * kernel[rowA + tap]
+                            sumB += sample * kernel[rowB + tap]
+                            tap += 1
+                        }
+                        output.append(sumA + (sumB - sumA) * blend)
+                    }
+                    position += step
+                }
+            }
+        }
+        // Drop what no later output frame can reach.
+        let keepFrom = max(0, Int(position.rounded(.down)) - half + 1)
+        if keepFrom > 0 {
+            history.removeFirst(keepFrom)
+            position -= Double(keepFrom)
+        }
+        self.position = position
+    }
+
+    /// Back on the input grid once drift correction has finished, so equal
+    /// rates are copied exactly again.
+    func settle() {
+        if inputRate == outputRate { position = position.rounded() }
+    }
+}
+
+/// One capture source on the shared recording timeline.
+final class TimelineSource {
+    /// Frames at `CAPTURE_RATE`, not yet taken by the writer.
+    var ready: [Float] = []
+    /// Timeline frames produced so far.
+    private(set) var produced = 0
+    private var resampler: StreamResampler?
+    private var declaredRate: Double = 0
+    private var rate: Double = CAPTURE_RATE
+    private var previousChunk: (time: Double, samples: Int)?
+    private var observedRates: [Double] = []
+    /// Times the delivered sample rate contradicted the declared one.
+    private(set) var rateCorrections = 0
+    private var placed = false
+    private var smoothedError = 0.0
+    private var correcting = false
+    /// Jumps (inserted silence or dropped overlap) after the first placement.
+    private(set) var realignments = 0
+
+    /// Beyond this the stream is re-placed at once: a real gap or overlap. A
+    /// chunk timed by its arrival is given more room for delivery jitter.
+    static let jumpSeconds = 0.03
+    static let arrivalJumpSeconds = 0.12
+    static let correctAboveSeconds = 0.003
+    static let settledBelowSeconds = 0.0003
+    static let standardRates: [Double] = [
+        8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000,
+    ]
+
+    private func use(rate newRate: Double) {
+        rate = newRate
+        resampler = StreamResampler(inputRate: newRate)
+        smoothedError = 0
+        correcting = false
+        observedRates.removeAll()
+    }
+
+    /// Sixteen consecutive chunks that agree with each other on a rate more
+    /// than 2 % away from the declared one mean the declaration is wrong (a
+    /// device changed format underneath the capture).
+    private func checkRate(time: Double, samples: Int, precise: Bool) {
+        defer { previousChunk = precise ? (time, samples) : nil }
+        guard precise, let previous = previousChunk, time > previous.time else {
+            if !precise { observedRates.removeAll() }
+            return
+        }
+        observedRates.append(Double(previous.samples) / (time - previous.time))
+        if observedRates.count > 16 { observedRates.removeFirst() }
+        guard observedRates.count == 16 else { return }
+        let mean = observedRates.reduce(0, +) / 16
+        guard !observedRates.contains(where: { abs($0 / mean - 1) > 0.015 }), abs(mean / rate - 1) > 0.02 else { return }
+        let nearest = TimelineSource.standardRates.min { abs($0 - mean) < abs($1 - mean) } ?? mean
+        let corrected = abs(nearest / mean - 1) < 0.01 ? nearest : mean
+        guard corrected != rate, corrected >= 4000, corrected <= 400_000 else { return }
+        rateCorrections += 1
+        use(rate: corrected)
+    }
+
+    /// Place `samples`, captured from `time` (seconds after the recording
+    /// started) at `sampleRate`. `precise` says the device supplied the time.
+    func push(_ samples: UnsafeBufferPointer<Float>, sampleRate: Double, time: Double, precise: Bool) {
+        guard samples.count > 0, sampleRate >= 4000, sampleRate <= 400_000 else { return }
+        if resampler == nil || declaredRate != sampleRate {
+            declaredRate = sampleRate
+            previousChunk = nil
+            use(rate: sampleRate)
+        }
+        checkRate(time: time, samples: samples.count, precise: precise)
+        let sampleRate = rate
+        guard let resampler = resampler else { return }
+        let contentTime = time - resampler.pendingInput / sampleRate
+        let error = contentTime * CAPTURE_RATE - Double(produced)
+        var input = samples
+        let jump = (precise ? TimelineSource.jumpSeconds : TimelineSource.arrivalJumpSeconds) * CAPTURE_RATE
+        if !placed || abs(error) > jump {
+            if placed { realignments += 1 }
+            if error > 0 {
+                insertSilence(inputSamples: Int((error * sampleRate / CAPTURE_RATE).rounded()))
+            } else {
+                let drop = min(input.count, Int((-error * sampleRate / CAPTURE_RATE).rounded()))
+                input = UnsafeBufferPointer(rebasing: input[drop...])
+            }
+            smoothedError = 0
+            correcting = false
+            resampler.trim = 0
+            resampler.settle()
+            if input.count == 0 { return }
+            placed = true
+        } else {
+            let weight = 1 - exp(-(Double(samples.count) / sampleRate) / 2.0)
+            smoothedError += weight * (error - smoothedError)
+            let magnitude = abs(smoothedError) / CAPTURE_RATE
+            if correcting && magnitude < TimelineSource.settledBelowSeconds {
+                correcting = false
+                resampler.trim = 0
+                resampler.settle()
+            } else if correcting || magnitude > TimelineSource.correctAboveSeconds {
+                correcting = true
+                // Close the gap over about five seconds, never by more than
+                // 0.15 % (inaudible), never slower than the drift itself.
+                let wanted = smoothedError / (CAPTURE_RATE * 5)
+                let bounded = max(0.0002, min(0.0015, abs(wanted)))
+                resampler.trim = smoothedError >= 0 ? bounded : -bounded
+            }
+        }
+        let before = ready.count
+        resampler.feed(input, into: &ready)
+        produced += ready.count - before
+    }
+
+    /// Fill with silence up to `frame` (the source delivered nothing).
+    func advance(to frame: Int) {
+        guard frame > produced else { return }
+        guard resampler != nil else {
+            ready.append(contentsOf: [Float](repeating: 0, count: frame - produced))
+            produced = frame
+            return
+        }
+        insertSilence(inputSamples: Int((Double(frame - produced) * rate / CAPTURE_RATE).rounded(.up)))
+    }
+
+    private func insertSilence(inputSamples: Int) {
+        guard let resampler = resampler, inputSamples > 0 else { return }
+        var remaining = inputSamples
+        let silence = [Float](repeating: 0, count: min(remaining, 48000))
+        while remaining > 0 {
+            let count = min(remaining, silence.count)
+            let before = ready.count
+            silence.withUnsafeBufferPointer { zeros in
+                resampler.feed(UnsafeBufferPointer(rebasing: zeros[0..<count]), into: &ready)
+            }
+            produced += ready.count - before
+            remaining -= count
+        }
+    }
+}
+
+/// Places the microphone and the system audio on one 48 kHz timeline by the
+/// time each chunk was captured and returns interleaved 16-bit stereo frames
+/// (left = microphone, right = system).
+final class CaptureTimeline {
+    /// A source this far behind the other is treated as not delivering.
+    static let stallSeconds = 1.0
+    static let stallMarginSeconds = 0.5
+    /// The microphone is delayed by this much against the echo reference so a
+    /// timestamp that is a few milliseconds off can never make the echo appear
+    /// to arrive before the speakers played it. Both channels carry the same
+    /// delay in the file.
+    static let echoLeadFrames = 768
+
+    let dualSource: Bool
+    let startTime: Double
+    let micGain: Float
+    private let mic = TimelineSource()
+    private let system = TimelineSource()
+    private var written = 0
+    private var canceller: EchoCanceller?
+    private var pendingMic: [Float] = []
+    private var pendingSystem: [Float] = []
+    private var micLine: [Float] = []
+    private var systemLine: [Float] = []
+    private var emitted = 0
+    private var muteChanges: [(frame: Int, muted: Bool)] = []
+    private var lastPushedMute = false
+    private var outputMuted = false
+    private var load = 0.0
+    private var slowBlocks = 0
+    /// True once the echo canceller was switched off because it could not keep
+    /// up with real time.
+    private(set) var echoCancellerOverloaded = false
+    /// True while the system source delivers nothing and silence stands in.
+    private(set) var systemStalled = false
+
+    init(startTime: Double, dualSource: Bool, echoCancellation: Bool, micGain: Float) {
+        self.startTime = startTime
+        self.dualSource = dualSource
+        self.micGain = micGain
+        if dualSource && echoCancellation {
+            canceller = EchoCanceller()
+            micLine = [Float](repeating: 0, count: CaptureTimeline.echoLeadFrames)
+            systemLine = [Float](repeating: 0, count: CaptureTimeline.echoLeadFrames)
+        }
+    }
+
+    var echoCancellationActive: Bool { canceller != nil && !echoCancellerOverloaded }
+    /// Times a better echo estimate took over; zero means nothing was removed.
+    var echoAdoptions: Int { canceller?.adoptions ?? 0 }
+    var realignments: Int { mic.realignments + system.realignments }
+    var rateCorrections: Int { mic.rateCorrections + system.rateCorrections }
+
+    /// A chunk's capture time: the device timestamp when it is plausible,
+    /// otherwise its arrival time minus its length.
+    private func chunkTime(hostTime: Double?, now: Double, duration: Double) -> (time: Double, precise: Bool) {
+        // A chunk's first sample cannot have been captured after the whole
+        // chunk was delivered, so a later timestamp describes something else
+        // (the end of the buffer, a presentation time) and is not used.
+        let arrival = now - duration
+        if let hostTime = hostTime, hostTime.isFinite, hostTime > arrival - 2.0, hostTime <= arrival + 0.002 {
+            return (hostTime - startTime, true)
+        }
+        return (arrival - startTime, false)
+    }
+
+    /// Microphone samples in −1…1 before gain. `muted` blanks them in the file
+    /// while the canceller keeps listening.
+    func pushMic(_ samples: [Float], sampleRate: Double, hostTime: Double?, now: Double, muted: Bool) {
+        guard !samples.isEmpty, sampleRate > 0 else { return }
+        if muted != lastPushedMute {
+            muteChanges.append((frame: mic.produced, muted: muted))
+            lastPushedMute = muted
+        }
+        let placement = chunkTime(hostTime: hostTime, now: now, duration: Double(samples.count) / sampleRate)
+        var scaled = samples
+        var index = 0
+        while index < scaled.count {
+            scaled[index] *= 32767
+            index += 1
+        }
+        scaled.withUnsafeBufferPointer {
+            mic.push($0, sampleRate: sampleRate, time: placement.time, precise: placement.precise)
+        }
+    }
+
+    /// System audio, mono, in 16-bit scale.
+    func pushSystem(_ samples: [Float], sampleRate: Double, hostTime: Double?, now: Double) {
+        guard dualSource, !samples.isEmpty, sampleRate > 0 else { return }
+        let placement = chunkTime(hostTime: hostTime, now: now, duration: Double(samples.count) / sampleRate)
+        samples.withUnsafeBufferPointer {
+            system.push($0, sampleRate: sampleRate, time: placement.time, precise: placement.precise)
+        }
+    }
+
+    /// Interleaved stereo frames that are ready to be written. `final` also
+    /// returns whatever is still buffered.
+    func drain(final: Bool = false) -> [Int16] {
+        var count: Int
+        if dualSource {
+            let stall = Int(CaptureTimeline.stallSeconds * CAPTURE_RATE)
+            let margin = Int(CaptureTimeline.stallMarginSeconds * CAPTURE_RATE)
+            if mic.produced - system.produced > stall {
+                system.advance(to: mic.produced - margin)
+                systemStalled = true
+            } else if system.produced - mic.produced > stall {
+                mic.advance(to: system.produced - margin)
+            } else if systemStalled && system.produced >= mic.produced {
+                systemStalled = false
+            }
+            if final {
+                let end = max(mic.produced, system.produced)
+                mic.advance(to: end)
+                system.advance(to: end)
+            }
+            count = min(mic.ready.count, system.ready.count)
+        } else {
+            count = mic.ready.count
+        }
+        var micFrames = [Float](mic.ready[0..<count])
+        mic.ready.removeFirst(count)
+        var systemFrames: [Float]
+        if dualSource {
+            systemFrames = [Float](system.ready[0..<count])
+            system.ready.removeFirst(count)
+        } else {
+            systemFrames = [Float](repeating: 0, count: count)
+        }
+        written += count
+
+        var muteOffset = 0
+        if let canceller = canceller {
+            muteOffset = CaptureTimeline.echoLeadFrames
+            pendingMic.append(contentsOf: micFrames)
+            pendingSystem.append(contentsOf: systemFrames)
+            if final {
+                // Push out the delay lines and the last partial block.
+                let tail = CaptureTimeline.echoLeadFrames
+                let padded = (pendingMic.count + tail + canceller.frame - 1) / canceller.frame * canceller.frame
+                let padding = padded - pendingMic.count
+                pendingMic.append(contentsOf: [Float](repeating: 0, count: padding))
+                pendingSystem.append(contentsOf: [Float](repeating: 0, count: padding))
+            }
+            micFrames = []
+            systemFrames = []
+            let block = canceller.frame
+            var offset = 0
+            while pendingMic.count - offset >= block {
+                micLine.append(contentsOf: pendingMic[offset..<(offset + block)])
+                systemLine.append(contentsOf: pendingSystem[offset..<(offset + block)])
+                var cleaned = [Float](micLine[0..<block])
+                if !echoCancellerOverloaded {
+                    let started = ProcessInfo.processInfo.systemUptime
+                    pendingSystem.withUnsafeBufferPointer { far in
+                        cleaned.withUnsafeMutableBufferPointer { near in
+                            canceller.process(
+                                far: far.baseAddress! + offset,
+                                near: UnsafePointer(near.baseAddress!),
+                                out: near.baseAddress!)
+                        }
+                    }
+                    noteLoad(seconds: ProcessInfo.processInfo.systemUptime - started, block: block)
+                }
+                micFrames.append(contentsOf: cleaned)
+                systemFrames.append(contentsOf: systemLine[0..<block])
+                micLine.removeFirst(block)
+                systemLine.removeFirst(block)
+                offset += block
+            }
+            pendingMic.removeFirst(offset)
+            pendingSystem.removeFirst(offset)
+            if final {
+                let total = written + CaptureTimeline.echoLeadFrames
+                let keep = max(0, min(micFrames.count, total - emitted))
+                micFrames.removeLast(micFrames.count - keep)
+                systemFrames.removeLast(systemFrames.count - keep)
+            }
+        }
+
+        return channelInterleave(mic: micFrames, system: systemFrames, muteOffset: muteOffset)
+    }
+
+    /// Interleaved stereo PCM: L = microphone (gain applied, blank while the
+    /// meeting microphone is muted), R = system audio.
+    private func channelInterleave(mic micFrames: [Float], system systemFrames: [Float], muteOffset: Int) -> [Int16] {
+        let frames = micFrames.count
+        var out = [Int16](repeating: 0, count: frames * 2)
+        var index = 0
+        while index < frames {
+            let position = emitted + index
+            while let change = muteChanges.first, change.frame + muteOffset <= position {
+                outputMuted = change.muted
+                muteChanges.removeFirst()
+            }
+            if !outputMuted {
+                out[2 * index] = Int16(max(-32767, min(32767, micFrames[index] * micGain)))
+            }
+            out[2 * index + 1] = Int16(max(-32767, min(32767, systemFrames[index])))
+            index += 1
+        }
+        emitted += frames
+        return out
+    }
+
+    /// The canceller must stay well ahead of real time; a build or machine
+    /// that cannot manage that records without it rather than fall behind.
+    private func noteLoad(seconds: Double, block: Int) {
+        let share = seconds / (Double(block) / CAPTURE_RATE)
+        load += 0.05 * (share - load)
+        slowBlocks = share > 0.6 ? slowBlocks + 1 : 0
+        if load > 0.5 || slowBlocks >= 20 { echoCancellerOverloaded = true }
+    }
+}
+
+// ─── END capture-dsp ─────────────────────────────────
+
 // ─── 音频数据管理器 + 源分离立体声 (L=mic, R=sys) ───
 
 class AudioRecorder {
@@ -691,10 +1896,14 @@ class AudioRecorder {
     private var systemLevelUpdatedAt: TimeInterval = 0
     private var meetingMicStateState: MeetingMicState = .unknown
     private var autoStopRequested = false
+    private var echoCancellationState = true
+    private var echoCancellerOverloadLogged = false
 
-    // Streaming buffers
-    private var sysBuf: [Int16] = []
-    private var micBuf: [Int16] = []
+    // Both sources placed by capture time; nil while idle.
+    private var timeline: CaptureTimeline?
+    /// A chunk delivered right after start began slightly before it; that
+    /// much is kept so a first word is never clipped.
+    private static let preRollSeconds = 0.1
 
     init() {
         recorderQueue.setSpecific(key: recorderQueueKey, value: true)
@@ -772,11 +1981,14 @@ class AudioRecorder {
         }
     }
 
-    func configure(silenceSeconds: TimeInterval, silenceThreshold: Float, outputDir: URL) {
+    func configure(
+        silenceSeconds: TimeInterval, silenceThreshold: Float, outputDir: URL, echoCancellation: Bool = true
+    ) {
         syncState {
             silenceSecondsState = silenceSeconds
             silenceThresholdState = silenceThreshold
             outputDirState = outputDir
+            echoCancellationState = echoCancellation
         }
     }
 
@@ -801,8 +2013,13 @@ class AudioRecorder {
             startTime = Date()
             lastMicAudioTime = Date()
             lastSysAudioTime = Date()
-            sysBuf = []
-            micBuf = []
+            timeline = CaptureTimeline(
+                startTime: hostClockSeconds() - AudioRecorder.preRollSeconds,
+                dualSource: !SYS_DISABLED,
+                echoCancellation: echoCancellationState,
+                micGain: micGainState
+            )
+            echoCancellerOverloadLogged = false
             micLevelState = 0
             systemLevelState = 0
             micLevelUpdatedAt = 0
@@ -824,14 +2041,18 @@ class AudioRecorder {
             stopSilenceMonitorOnQueue()
             let dur = startTime.map { Int(Date().timeIntervalSince($0)) } ?? 0
             flushBuffersOnQueue()
+            if let timeline = timeline, timeline.dualSource {
+                log("🎚 Capture timeline: echoCancellation=\(timeline.echoCancellationActive ? "on" : "off") "
+                    + "echoEstimates=\(timeline.echoAdoptions) realignments=\(timeline.realignments) "
+                    + "rateCorrections=\(timeline.rateCorrections)")
+            }
             let p = writer?.url.path
             writer?.finalize()
             writer = nil
+            timeline = nil
             startTime = nil
             lastMicAudioTime = nil
             lastSysAudioTime = nil
-            sysBuf = []
-            micBuf = []
             micLevelState = 0
             systemLevelState = 0
             micLevelUpdatedAt = 0
@@ -843,33 +2064,52 @@ class AudioRecorder {
         }
     }
 
-    func onSysAudio(_ samples: [Int16]) {
+    /// Interleaved stereo system audio. `hostTime` is when its first sample
+    /// was captured (host-clock seconds) when the backend knows it, and
+    /// `sampleRate` the rate the backend delivers.
+    func onSysAudio(_ samples: [Int16], hostTime: Double? = nil, sampleRate: Double = Double(SAMPLE_RATE)) {
+        let arrival = hostClockSeconds()
         recorderQueue.async { [weak self] in
             guard let self = self, self.isRecordingState else { return }
-            self.sysBuf.append(contentsOf: samples)
-            self.sysGapMicFallbackLogged = false
             let rms = self.calcRMS(samples)
             self.systemLevelState = max(rms, self.systemLevelState * 0.72)
             self.systemLevelUpdatedAt = ProcessInfo.processInfo.systemUptime
             if rms > self.silenceThresholdState {
                 self.lastSysAudioTime = Date()
             }
+            guard let timeline = self.timeline else { return }
+            // R = (sysL + sysR) / 2
+            let frames = samples.count / 2
+            var mono = [Float](repeating: 0, count: frames)
+            var index = 0
+            while index < frames {
+                mono[index] = Float(Int32(samples[2 * index]) + Int32(samples[2 * index + 1])) * 0.5
+                index += 1
+            }
+            timeline.pushSystem(mono, sampleRate: sampleRate, hostTime: hostTime, now: arrival)
             self.mixAndWriteOnQueue()
         }
     }
 
-    func onMicAudio(_ samples: [Float]) {
+    /// Mono microphone samples in −1…1; `hostTime` and `sampleRate` as above.
+    func onMicAudio(_ samples: [Float], hostTime: Double? = nil, sampleRate: Double = Double(SAMPLE_RATE)) {
+        let arrival = hostClockSeconds()
         recorderQueue.async { [weak self] in
             guard let self = self, self.isRecordingState else { return }
             let gain = self.micGainState
+            let muted = self.meetingMicStateState == .muted
             let ints = micSamplesForRecording(samples, gain: gain, meetingState: self.meetingMicStateState)
-            self.micBuf.append(contentsOf: ints)
             let rms = self.calcRMS(ints)
-            self.micLevelState = self.meetingMicStateState == .muted ? 0 : max(rms, self.micLevelState * 0.72)
+            self.micLevelState = muted ? 0 : max(rms, self.micLevelState * 0.72)
             self.micLevelUpdatedAt = ProcessInfo.processInfo.systemUptime
-            if self.meetingMicStateState != .muted && rms > self.silenceThresholdState {
+            if !muted && rms > self.silenceThresholdState {
                 self.lastMicAudioTime = Date()
             }
+            guard let timeline = self.timeline else { return }
+            // The timeline receives the real signal even while the meeting
+            // microphone is muted, so the echo canceller keeps tracking the
+            // room; it blanks the muted stretch in the file itself.
+            timeline.pushMic(samples, sampleRate: sampleRate, hostTime: hostTime, now: arrival, muted: muted)
             self.mixAndWriteOnQueue()
         }
     }
@@ -904,84 +2144,31 @@ class AudioRecorder {
         return sqrt(sum / Float(s.count))
     }
 
-    /// Produce an interleaved stereo PCM stream where L=mic mono and
-    /// R=(sysL + sysR)/2 downmixed to mono. Source-separated; no ducking.
-    /// Inputs:
-    ///   - sysStereo: interleaved Int16 stereo (length must be even)
-    ///   - micMono:   Int16 mono samples
-    /// Output length is `sysStereo.count` (one stereo Int16 per frame).
-    private func channelInterleave(sysStereo: [Int16], micMono: [Int16]) -> [Int16] {
-        let frames = sysStereo.count / 2
-        var out = [Int16](repeating: 0, count: frames * 2)
-        let micFrames = micMono.count
-
-        for i in 0..<frames {
-            // L = mic mono (zero-padded if mic short)
-            out[2 * i] = i < micFrames ? micMono[i] : 0
-            // R = (sysL + sysR) / 2 with overflow-safe Int32 widening
-            let sysL = Int32(sysStereo[2 * i])
-            let sysR = Int32(sysStereo[2 * i + 1])
-            out[2 * i + 1] = Int16((sysL + sysR) / 2)
-        }
-        return out
-    }
-
-    /// 流式 source-separated: 从 sysBuf/micBuf 取等量数据,
-    /// 写出 L=mic / R=sys downmix(L+R/2) 的立体声 PCM.
+    /// 流式 source-separated: write whatever the capture timeline has ready.
+    /// The timeline places both sources by the time they were captured, so
+    /// neither a silent system channel nor a late callback can slide L=mic
+    /// against R=sys downmix(L+R/2); see CaptureTimeline.
     private func mixAndWriteOnQueue() {
-        guard let w = writer else { return }
-
-        let sysFrames = sysBuf.count / 2
-        let micFrames = micBuf.count
-        let micOnly = SYS_DISABLED
-        // If the process tap is stuck delivering all-zero buffers, sysBuf never
-        // receives frames. Keep preserving the mic track instead of letting it
-        // pile up in memory until a force-kill leaves only an 82-byte WAV header.
-        let forceMicOnly = !micOnly && sysFrames == 0 && micFrames >= Int(SAMPLE_RATE)
-        // In normal meeting recordings the mic and system callbacks arrive on
-        // independent queues. Driving output by the longer buffer turns
-        // each early callback into a zero-padded chunk, stretching the timeline
-        // into audible sys-only/mic-only stutter. Only true mic-only recordings
-        // and sys-gap fallback recordings may be driven by mic frames; ordinary
-        // dual-source recordings write common frames and leave the short side
-        // buffered for the next callback.
-        let outFrames = (micOnly || forceMicOnly) ? micFrames : min(sysFrames, micFrames)
-        guard outFrames >= 512 else { return }  // wait for ~10 ms
-
-        let micChunk = Array(micBuf.prefix(outFrames))
-        micBuf.removeFirst(outFrames)
-
-        let sysChunk: [Int16]
-        if micOnly || forceMicOnly {
-            sysChunk = [Int16](repeating: 0, count: outFrames * 2)
-        } else {
-            sysChunk = Array(sysBuf.prefix(outFrames * 2))
-            sysBuf.removeFirst(outFrames * 2)
+        guard let w = writer, let timeline = timeline else { return }
+        let out = timeline.drain()
+        if timeline.systemStalled != sysGapMicFallbackLogged {
+            sysGapMicFallbackLogged = timeline.systemStalled
+            if timeline.systemStalled {
+                log("⚠️ Sys audio unavailable; preserving mic-only audio until system audio resumes")
+            }
         }
-        let shouldLogFallback = forceMicOnly && !sysGapMicFallbackLogged
-        if forceMicOnly { sysGapMicFallbackLogged = true }
-
-        if shouldLogFallback {
-            log("⚠️ Sys audio unavailable; preserving mic-only audio until system audio resumes")
+        if timeline.echoCancellerOverloaded && !echoCancellerOverloadLogged {
+            echoCancellerOverloadLogged = true
+            log("⚠️ Echo cancellation could not keep up with real time; recording continues without it")
         }
-        let out = channelInterleave(sysStereo: sysChunk, micMono: micChunk)
+        guard !out.isEmpty else { return }
         w.append(Data(bytes: out, count: out.count * 2))
     }
 
     private func flushBuffersOnQueue() {
-        guard let w = writer else { return }
-        let sysFrames = sysBuf.count / 2
-        let micFrames = micBuf.count
-        let outFrames = max(sysFrames, micFrames)
-        if outFrames == 0 { return }
-
-        let micChunk: [Int16] = micBuf + [Int16](repeating: 0, count: max(0, outFrames - micFrames))
-        let sysChunk: [Int16] = sysBuf + [Int16](repeating: 0, count: max(0, outFrames * 2 - sysBuf.count))
-        micBuf.removeAll()
-        sysBuf.removeAll()
-
-        let out = channelInterleave(sysStereo: Array(sysChunk.prefix(outFrames * 2)),
-                                     micMono:   Array(micChunk.prefix(outFrames)))
+        guard let w = writer, let timeline = timeline else { return }
+        let out = timeline.drain(final: true)
+        guard !out.isEmpty else { return }
         w.append(Data(bytes: out, count: out.count * 2))
     }
 
@@ -1248,7 +2435,7 @@ class MicCapture {
         }
         let fmt = input.outputFormat(forBus: 0)
 
-        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] buf, _ in
+        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] buf, when in
             guard let self = self else { return }
             guard let chData = buf.floatChannelData else { return }
             let len = Int(buf.frameLength)
@@ -1267,7 +2454,10 @@ class MicCapture {
                 let divisor = Float(channels)
                 samples = mixed.map { $0 / divisor }
             }
-            self.recorder.onMicAudio(samples)
+            // The input device's own rate and capture time: neither is
+            // assumed to be 48 kHz or "now".
+            let hostTime: Double? = when.isHostTimeValid ? hostClockSeconds(ticks: when.hostTime) : nil
+            self.recorder.onMicAudio(samples, hostTime: hostTime, sampleRate: buf.format.sampleRate)
         }
 
         do {
@@ -1288,7 +2478,7 @@ class MicCapture {
                 }
             }
             MIC_READY = true; MIC_ERROR = ""
-            log("🎤 Mic capture started (channels=\(fmt.channelCount), gain=\(recorder.micGain)x)")
+            log("🎤 Mic capture started (channels=\(fmt.channelCount), rate=\(Int(fmt.sampleRate)), gain=\(recorder.micGain)x)")
         }
         catch { MIC_READY = false; MIC_ERROR = "\(error)"; log("Mic start failed: \(error)") }
     }
@@ -1368,7 +2558,15 @@ class SysAudioOutput: NSObject, SCStreamOutput {
         }
         guard !stereoFloats.isEmpty else { return }
         let int16s = stereoFloats.map { Int16(max(-1.0, min(1.0, $0)) * Float(Int16.max)) }
-        recorder.onSysAudio(int16s)
+        // Sample buffers are stamped on the host clock; the recorder ignores
+        // a stamp that cannot be a capture time.
+        let stamp = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(buf))
+        let rate = asbd?.mSampleRate ?? 0
+        recorder.onSysAudio(
+            int16s,
+            hostTime: stamp.isFinite ? stamp : nil,
+            sampleRate: rate > 0 ? rate : Double(SAMPLE_RATE)
+        )
     }
 }
 
@@ -1635,6 +2833,8 @@ final class ProcessTapBackend: CaptureBackend {
     private let lifecycleLock = NSLock()
     private var running = false
     private var _lastError = ""
+    /// The tap follows the output device's format; it is not always 48 kHz.
+    private var tapSampleRate = Double(SAMPLE_RATE)
 
     // ── Pitfall 3 zero-buffer detection state ──
     // Real silence and a stuck tap both arrive as all-zero buffers. Recover once
@@ -1712,7 +2912,7 @@ final class ProcessTapBackend: CaptureBackend {
             zeroRecoveryPolicy.resetForRecording()
             lock.unlock()
             recordSystemAudioCheck(succeeded: true)
-            log("🔊 Sys tap capture started")
+            log("🔊 Sys tap capture started (rate=\(Int(tapSampleRate)))")
         } else {
             lifecycleLock.unlock()
             recordSystemAudioCheck(succeeded: false, error: _lastError)
@@ -1783,14 +2983,15 @@ final class ProcessTapBackend: CaptureBackend {
         // accepted by the HAL (that is what forces the TCC handshake). Skip the
         // IO proc so the probe never streams a single frame.
         if probe { return true }
+        tapSampleRate = readTapSampleRate(tap: tap, aggregate: agg)
 
         // 5. Install an IO proc that converts Float32 → interleaved Int16 and feeds
         //    the existing sink. The block runs on a realtime CoreAudio thread.
         var proc: AudioDeviceIOProcID?
         let procErr = AudioDeviceCreateIOProcIDWithBlock(&proc, agg, nil) {
-            [weak self] (_, inInputData, _, _, _) in
+            [weak self] (_, inInputData, inInputTime, _, _) in
             guard let self = self else { return }
-            self.handleIO(inInputData)
+            self.handleIO(inInputData, inputTime: inInputTime)
         }
         guard procErr == noErr, let p = proc else {
             _lastError = "AudioDeviceCreateIOProcIDWithBlock failed (OSStatus \(procErr))"
@@ -1824,10 +3025,39 @@ final class ProcessTapBackend: CaptureBackend {
         return uidCF as String
     }
 
+    /// The rate the tap delivers at: its own stream format, else the
+    /// aggregate device's nominal rate. The recorder still checks this against
+    /// the timestamps, so a stale answer cannot bend the recording.
+    private func readTapSampleRate(tap: AudioObjectID, aggregate: AudioObjectID) -> Double {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var format = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        if AudioObjectGetPropertyData(tap, &address, 0, nil, &size, &format) == noErr,
+           format.mSampleRate >= 8000, format.mSampleRate <= 384_000 {
+            return format.mSampleRate
+        }
+        var nominal: Float64 = 0
+        size = UInt32(MemoryLayout<Float64>.size)
+        address.mSelector = kAudioDevicePropertyNominalSampleRate
+        if AudioObjectGetPropertyData(aggregate, &address, 0, nil, &size, &nominal) == noErr,
+           nominal >= 8000, nominal <= 384_000 {
+            return nominal
+        }
+        return Double(SAMPLE_RATE)
+    }
+
     // ── IO callback: Float32 AudioBufferList → interleaved Int16 → sink ──
-    private func handleIO(_ inInputData: UnsafePointer<AudioBufferList>) {
+    private func handleIO(_ inInputData: UnsafePointer<AudioBufferList>, inputTime: UnsafePointer<AudioTimeStamp>) {
         let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
         guard abl.count > 0 else { return }
+        let stamp = inputTime.pointee
+        let hostTime: Double? = stamp.mFlags.contains(.hostTimeValid) && stamp.mHostTime != 0
+            ? hostClockSeconds(ticks: stamp.mHostTime)
+            : nil
 
         // Gather Float32 samples across the buffer list. A tap aggregate may
         // deliver either one interleaved buffer (mChannelsPerFrame > 1) or
@@ -1900,19 +3130,22 @@ final class ProcessTapBackend: CaptureBackend {
                     )
                 }
             }
-            return   // don't push silence into the WAV
+        } else {
+            // Real audio resets and re-arms the current zero-buffer episode.
+            lock.lock()
+            _ = zeroRecoveryPolicy.observe(
+                allZero: false,
+                running: running,
+                rebuilding: rebuilding
+            )
+            lock.unlock()
         }
 
-        // Real audio resets and re-arms the current zero-buffer episode.
-        lock.lock()
-        _ = zeroRecoveryPolicy.observe(
-            allZero: false,
-            running: running,
-            rebuilding: rebuilding
-        )
-        lock.unlock()
+        // Silence is recorded like any other audio. Leaving it out removed
+        // that time from the system channel only, which slid everything after
+        // it against the microphone: whoever spoke next was heard twice.
         let int16s = stereoFloats.map { Int16(max(-1.0, min(1.0, $0)) * Float(Int16.max)) }
-        recorder.onSysAudio(int16s)
+        recorder.onSysAudio(int16s, hostTime: hostTime, sampleRate: tapSampleRate)
     }
 
     /// Pitfall 3 recovery: full teardown then rebuild of the tap+aggregate stack.
@@ -2361,7 +3594,15 @@ class SocketServer {
             } else {
                 outputDir = RECORDING_DIR
             }
-            recorder.configure(silenceSeconds: silenceSeconds, silenceThreshold: silenceThreshold, outputDir: outputDir)
+            // Echo cancellation is on unless the request turns it off
+            // (audio.echo_cancellation); omitting the field resets to on.
+            let echoCancellation = (json["echo_cancellation"] as? Bool) ?? true
+            recorder.configure(
+                silenceSeconds: silenceSeconds,
+                silenceThreshold: silenceThreshold,
+                outputDir: outputDir,
+                echoCancellation: echoCancellation
+            )
             // Start the OS capture sources before creating the WAV/replying. The
             // previous deferred-start design returned "recording" while ProcessTap
             // and AVAudioEngine were still starting, so the first seconds after
@@ -2599,6 +3840,13 @@ if CommandLine.arguments.contains("--path-contract-self-test") {
 }
 
 if CommandLine.arguments.contains("--self-test") {
+    // Not `assert`: the daemon is built with -O, which compiles asserts out.
+    func selfCheck(_ condition: @autoclosure () -> Bool, line: UInt = #line) {
+        if !condition() {
+            fputs("audio_daemon self-test failed at line \(line)\n", stderr)
+            exit(1)
+        }
+    }
     let socketTestRoot = FileManager.default.fileExists(atPath: "/private/tmp")
         ? URL(fileURLWithPath: "/private/tmp", isDirectory: true)
         : FileManager.default.temporaryDirectory
@@ -2607,7 +3855,7 @@ if CommandLine.arguments.contains("--self-test") {
     try! FileManager.default.createDirectory(at: socketTestDirectory, withIntermediateDirectories: true)
     let socketTestPath = socketTestDirectory.appendingPathComponent("daemon.sock")
     let socketTestFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-    assert(socketTestFD >= 0)
+    selfCheck(socketTestFD >= 0)
     var socketTestAddress = sockaddr_un()
     socketTestAddress.sun_family = sa_family_t(AF_UNIX)
     _ = socketTestPath.path.withCString {
@@ -2618,66 +3866,66 @@ if CommandLine.arguments.contains("--self-test") {
             Darwin.bind(socketTestFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
         }
     }
-    assert(socketTestBind == 0)
-    assert(Darwin.listen(socketTestFD, 1) == 0)
-    assert(unixSocketIsReachable(at: socketTestPath))
-    assert(FileManager.default.fileExists(atPath: socketTestPath.path))
+    selfCheck(socketTestBind == 0)
+    selfCheck(Darwin.listen(socketTestFD, 1) == 0)
+    selfCheck(unixSocketIsReachable(at: socketTestPath))
+    selfCheck(FileManager.default.fileExists(atPath: socketTestPath.path))
     close(socketTestFD)
 
     let lockTestPath = socketTestDirectory.appendingPathComponent("daemon.lock")
     let firstLockFD = acquireExclusiveFileLock(at: lockTestPath)
-    assert(firstLockFD != nil)
-    assert(acquireExclusiveFileLock(at: lockTestPath) == nil)
+    selfCheck(firstLockFD != nil)
+    selfCheck(acquireExclusiveFileLock(at: lockTestPath) == nil)
     close(firstLockFD!)
     let secondLockFD = acquireExclusiveFileLock(at: lockTestPath)
-    assert(secondLockFD != nil)
+    selfCheck(secondLockFD != nil)
     close(secondLockFD!)
     try? FileManager.default.removeItem(at: socketTestDirectory)
 
-    assert(MeetingMuteClassifier.classifyControlLabel("Unmute My Audio") == .muted)
-    assert(MeetingMuteClassifier.classifyControlLabel("开启麦克风 (⌘D)") == .muted)
-    assert(MeetingMuteClassifier.classifyControlLabel("Mute") == .unmuted)
-    assert(MeetingMuteClassifier.classifyControlLabel("关闭麦克风 (⌘D)") == .unmuted)
-    assert(MeetingMuteClassifier.classifyControlLabel("Ask to Unmute") == nil)
-    assert(MeetingMuteClassifier.isSupportedMeetingWindow(
+    selfCheck(MeetingMuteClassifier.classifyControlLabel("Unmute My Audio") == .muted)
+    selfCheck(MeetingMuteClassifier.classifyControlLabel("开启麦克风 (⌘D)") == .muted)
+    selfCheck(MeetingMuteClassifier.classifyControlLabel("Mute") == .unmuted)
+    selfCheck(MeetingMuteClassifier.classifyControlLabel("关闭麦克风 (⌘D)") == .unmuted)
+    selfCheck(MeetingMuteClassifier.classifyControlLabel("Ask to Unmute") == nil)
+    selfCheck(MeetingMuteClassifier.isSupportedMeetingWindow(
         appName: "Google Chrome",
         bundleID: "com.google.Chrome",
         title: "Meet - abc-defg-hij"
     ))
-    assert(!MeetingMuteClassifier.isSupportedMeetingWindow(
+    selfCheck(!MeetingMuteClassifier.isSupportedMeetingWindow(
         appName: "Google Chrome",
         bundleID: "com.google.Chrome",
         title: "Gmail"
     ))
-    assert(micSamplesForRecording([0.5], gain: 1, meetingState: .muted) == [0])
-    assert(micSamplesForRecording([0.5], gain: 1, meetingState: .unknown)[0] > 0)
+    selfCheck(micSamplesForRecording([0.5], gain: 1, meetingState: .muted) == [0])
+    selfCheck(micSamplesForRecording([0.5], gain: 1, meetingState: .unknown)[0] > 0)
 
     var recovery = ZeroBufferRecoveryPolicy(threshold: 3, maxAttempts: 2)
-    assert(!recovery.observe(allZero: true, running: true, rebuilding: false))
-    assert(!recovery.observe(allZero: true, running: true, rebuilding: false))
-    assert(recovery.observe(allZero: true, running: true, rebuilding: false))
+    selfCheck(!recovery.observe(allZero: true, running: true, rebuilding: false))
+    selfCheck(!recovery.observe(allZero: true, running: true, rebuilding: false))
+    selfCheck(recovery.observe(allZero: true, running: true, rebuilding: false))
     recovery.commitRecoveryAttempt()
     let firstEpisode = recovery.episode
-    assert(!recovery.observe(allZero: true, running: true, rebuilding: false))
-    assert(!recovery.observe(allZero: false, running: true, rebuilding: false))
-    assert(recovery.episode != firstEpisode)
-    assert(!recovery.observe(allZero: true, running: true, rebuilding: false))
-    assert(!recovery.observe(allZero: true, running: true, rebuilding: false))
-    assert(recovery.observe(allZero: true, running: true, rebuilding: false))
+    selfCheck(!recovery.observe(allZero: true, running: true, rebuilding: false))
+    selfCheck(!recovery.observe(allZero: false, running: true, rebuilding: false))
+    selfCheck(recovery.episode != firstEpisode)
+    selfCheck(!recovery.observe(allZero: true, running: true, rebuilding: false))
+    selfCheck(!recovery.observe(allZero: true, running: true, rebuilding: false))
+    selfCheck(recovery.observe(allZero: true, running: true, rebuilding: false))
     recovery.commitRecoveryAttempt()
-    assert(!recovery.observe(allZero: false, running: true, rebuilding: false))
-    assert(!recovery.observe(allZero: true, running: true, rebuilding: false))
-    assert(!recovery.observe(allZero: true, running: true, rebuilding: false))
-    assert(!recovery.observe(allZero: true, running: true, rebuilding: false))
+    selfCheck(!recovery.observe(allZero: false, running: true, rebuilding: false))
+    selfCheck(!recovery.observe(allZero: true, running: true, rebuilding: false))
+    selfCheck(!recovery.observe(allZero: true, running: true, rebuilding: false))
+    selfCheck(!recovery.observe(allZero: true, running: true, rebuilding: false))
     recovery.resetForRecording()
-    assert(!recovery.observe(allZero: true, running: true, rebuilding: false))
-    assert(!recovery.observe(allZero: true, running: true, rebuilding: false))
-    assert(recovery.observe(allZero: true, running: true, rebuilding: false))
+    selfCheck(!recovery.observe(allZero: true, running: true, rebuilding: false))
+    selfCheck(!recovery.observe(allZero: true, running: true, rebuilding: false))
+    selfCheck(recovery.observe(allZero: true, running: true, rebuilding: false))
 
     let recorder = AudioRecorder()
     // Exercise the real mic-only start path without opening hardware or asking
     // for permissions. Both supported backends must preserve the last check.
-    assert(SYS_ACCESS.status == "unknown")
+    selfCheck(SYS_ACCESS.status == "unknown")
     var permissionBackends: [CaptureBackend] = [ScreenCaptureKitBackend(recorder: recorder)]
     if #available(macOS 14.4, *) {
         permissionBackends.append(ProcessTapBackend(recorder: recorder))
@@ -2686,14 +3934,14 @@ if CommandLine.arguments.contains("--self-test") {
     for backend in permissionBackends {
         recordSystemAudioCheck(succeeded: true)
         backend.startCapture()
-        assert(!SYS_READY && SYS_ACCESS.status == "granted")
+        selfCheck(!SYS_READY && SYS_ACCESS.status == "granted")
         backend.stopCapture()
-        assert(SYS_ACCESS.status == "granted")
+        selfCheck(SYS_ACCESS.status == "granted")
         recordSystemAudioCheck(succeeded: false, error: "test device unavailable")
         backend.startCapture()
-        assert(!SYS_READY && SYS_ACCESS.status == "check_failed")
+        selfCheck(!SYS_READY && SYS_ACCESS.status == "check_failed")
         recordSystemAudioCheck(succeeded: true)
-        assert(SYS_READY && SYS_ACCESS.status == "granted" && SYS_ERROR.isEmpty)
+        selfCheck(SYS_READY && SYS_ACCESS.status == "granted" && SYS_ERROR.isEmpty)
     }
     SYS_DISABLED = false
     recorder._selfTestSetSilenceState(
@@ -2702,23 +3950,35 @@ if CommandLine.arguments.contains("--self-test") {
         sysLast: Date(timeIntervalSinceNow: -2),
         silenceSeconds: 1
     )
-    assert(recorder.silenceExpired())
+    selfCheck(recorder.silenceExpired())
     recorder._selfTestSetSilenceState(
         recording: true,
         micLast: Date(),
         sysLast: Date(timeIntervalSinceNow: -2),
         silenceSeconds: 1
     )
-    assert(!recorder.silenceExpired())
+    selfCheck(!recorder.silenceExpired())
     // The caption envelope includes system audio, while a muted mic stays quiet.
-    assert(recorder.micLevel == 0 && recorder.systemLevel == 0)
+    selfCheck(recorder.micLevel == 0 && recorder.systemLevel == 0)
     recorder.onSysAudio([3_276, -3_276])
-    assert(recorder.systemLevel > 0.09 && recorder.micLevel == 0)
+    selfCheck(recorder.systemLevel > 0.09 && recorder.micLevel == 0)
     recorder.updateMeetingMicState(.muted)
     recorder.onMicAudio([0.5, -0.5])
-    assert(recorder.micLevel == 0)
+    selfCheck(recorder.micLevel == 0)
     Thread.sleep(forTimeInterval: 0.55)
-    assert(recorder.systemLevel == 0) // A disconnected/stalled source must not stick.
+    selfCheck(recorder.systemLevel == 0) // A disconnected/stalled source must not stick.
+
+    // The capture timeline keeps L=mic and R=sys in step by capture time: the
+    // system channel starts 50 ms after the microphone here and must land
+    // 2400 frames into the file, not at its start.
+    let stepTimeline = CaptureTimeline(startTime: 10, dualSource: true, echoCancellation: false, micGain: 1)
+    stepTimeline.pushMic([Float](repeating: 0.5, count: 4800), sampleRate: 48000, hostTime: 10.0, now: 10.1, muted: false)
+    stepTimeline.pushSystem([Float](repeating: 1000, count: 4800), sampleRate: 48000, hostTime: 10.05, now: 10.15)
+    let stepFrames = stepTimeline.drain(final: true)
+    selfCheck(stepFrames.count >= 2 * 7000)
+    selfCheck(stepFrames[2 * 1000] == 16383 && stepFrames[2 * 1000 + 1] == 0)
+    selfCheck(stepFrames[2 * 3000] == 16383 && stepFrames[2 * 3000 + 1] == 1000)
+    selfCheck(stepFrames[2 * 6000] == 0 && stepFrames[2 * 6000 + 1] == 1000)
     print("audio_daemon self-test ok")
     exit(0)
 }

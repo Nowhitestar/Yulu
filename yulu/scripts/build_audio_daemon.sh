@@ -79,7 +79,10 @@ fi
 bash "$SCRIPT_DIR/build_yulu_shell.sh" "$SHELL_BIN" \
   ${SHELL_SWIFT_FLAGS[@]+"${SHELL_SWIFT_FLAGS[@]}"} \
   ${SPARKLE_LINK_FLAGS[@]+"${SPARKLE_LINK_FLAGS[@]}"}
-swiftc "${SWIFT_TARGET[@]}" -o "$BIN" audio_daemon.swift \
+# -O: the capture timeline and echo canceller in audio_daemon.swift are plain
+# Swift loops that run on every audio block; unoptimized they cost several
+# times the CPU for the whole length of a meeting.
+swiftc "${SWIFT_TARGET[@]}" -o "$BIN" audio_daemon.swift -O \
   -framework Cocoa \
   -framework ScreenCaptureKit \
   -framework AVFoundation \

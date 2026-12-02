@@ -218,6 +218,10 @@ def _daemon_start_payload(title, cfg):
     silence_threshold = cfg.get("silence_threshold")
     if isinstance(silence_threshold, (int, float)) and 0 <= silence_threshold <= 1:
         payload["silence_threshold"] = silence_threshold
+    # Capture removes the speakers' sound from the microphone channel unless
+    # the setting is explicitly off; the daemon's own default is on.
+    if cfg.get("echo_cancellation") is False:
+        payload["echo_cancellation"] = False
     return payload
 
 

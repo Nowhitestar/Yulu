@@ -311,18 +311,21 @@ def test_tap_feeds_existing_sink():
     )
 
 
-def test_dual_source_recording_writes_common_frames_not_zero_padded_max():
+def test_dual_source_recording_is_placed_by_capture_time_not_arrival_order():
     src = _source()
     start = src.index("private func mixAndWriteOnQueue()")
     end = src.index("private func flushBuffersOnQueue()", start)
     body = src[start:end]
-    assert "min(sysFrames, micFrames)" in body, (
-        "dual-source recording must write only common mic/sys frames"
+    assert "timeline.drain()" in body, (
+        "dual-source recording must write what the capture timeline placed"
     )
-    assert "max(sysFrames, micFrames)" not in body, (
+    assert "max(sysFrames, micFrames)" not in src, (
         "max(sysFrames, micFrames) zero-pads async callbacks and stretches the WAV timeline"
     )
-    assert "let micOnly = SYS_DISABLED" in body, (
+    assert "min(sysFrames, micFrames)" not in src, (
+        "pairing by arrival count lets the microphone and system channels slide apart"
+    )
+    assert "dualSource: !SYS_DISABLED" in src, (
         "mic-only recordings must remain explicitly gated by SYS_DISABLED"
     )
 

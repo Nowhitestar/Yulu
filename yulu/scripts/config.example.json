@@ -47,6 +47,7 @@
     "output_dir": "/path/to/Yulu/meeting-recordings",
     "format": "wav",
     "archive_format": "aac",
+    "echo_cancellation": true,
     "silence_threshold": 0.01,
     "silence_duration_sec": 300,
     "half_duplex": true,
