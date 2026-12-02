@@ -4,6 +4,13 @@ All notable changes to Yulu are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.34.1](https://github.com/Nowhitestar/Yulu/compare/v0.34.0...v0.34.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **live-notes:** draw a diagram only when bullets would be hard to follow ([#282](https://github.com/Nowhitestar/Yulu/issues/282)) ([e39c0b1](https://github.com/Nowhitestar/Yulu/commit/e39c0b17a240f1e7f8e2ef0f760eefcbd0cdc70c))
+
 ## [0.34.0](https://github.com/Nowhitestar/Yulu/compare/v0.33.0...v0.34.0) (2026-11-30)
 
 
