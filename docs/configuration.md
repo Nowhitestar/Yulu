@@ -152,10 +152,15 @@ the system channel to remove that sound from the microphone channel:
   a quarter of a second) are outside what it can model; the recording is then
   the same as with the setting off.
 
+Echo cancellation adds a small, steady CPU load while a meeting is recorded.
+If capture cannot keep up for several seconds, it logs that and records the
+rest of the meeting without it.
+
 Dictation records the microphone only and is not affected. The capture log
 (`audio_daemon.log`) ends each meeting recording with a
 `Capture timeline: …` line that shows whether echo cancellation ran, how many
-estimates it adopted, and how often a source had to be re-placed.
+estimates it adopted, and how often a source had to be re-placed
+([what the fields mean](operations.md#the-other-side-is-heard-twice-in-a-recording)).
 
 ### Recording audio storage
 

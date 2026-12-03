@@ -122,6 +122,9 @@ struct Device {
     /// Added to every device timestamp (a device that stamps something other
     /// than the first sample).
     var stampOffset: Double = 0
+    /// Chunks that would arrive inside one of these ranges arrive together at
+    /// its end (the delivering thread was starved).
+    var starved: [(Double, Double)] = []
 }
 
 struct Result {
@@ -147,7 +150,10 @@ func record(
             let end = time + Double(device.chunk) / device.actualRate
             let out = device.outages.contains { time >= $0.0 && time < $0.1 }
             if !out {
-                let arrival = end + device.latency + device.jitter * random.next()
+                var arrival = end + device.latency + device.jitter * random.next()
+                for (from, to) in device.starved where arrival >= from && arrival < to {
+                    arrival = to + Double(first) * 1e-12
+                }
                 events.append(Event(arrival: arrival, isMic: isMic, range: first..<(first + device.chunk), time: time))
             }
             first += device.chunk
@@ -323,6 +329,12 @@ func lagsMs(_ result: Result, utterances: [(Double, Double)]) -> [Double] {
     }
 }
 
+/// Lag of the microphone channel behind the system channel inside a stretch
+/// of the written file, in milliseconds.
+func fileLagMs(_ result: Result, from: Double, to: Double) -> Double {
+    Double(bestLag(result.right, result.left, range: Int(from * 48000)..<Int(to * 48000), reach: 4800)) / 48.0
+}
+
 section("timeline_silent_system") {
     // The reported bug: the process tap delivers nothing audible between
     // remote utterances. The echo must stay 20 ms behind the system channel.
@@ -393,6 +405,72 @@ section("timeline_wrong_rate") {
     report("wrong_rate_seconds", Double(result.left.count) / 48000)
 }
 
+section("timeline_wrong_rate_untimed") {
+    // The same, and the device gives no timestamps: arrival times have to do.
+    let remote = speech(seed: 21, seconds: 30, rate: 44100, pauses: false)
+    var system = [Float](repeating: 0, count: remote.count)
+    for (from, to) in utterances {
+        for n in Int(from * 44100)..<min(remote.count, Int(to * 44100)) { system[n] = remote[n] }
+    }
+    var micSamples = [Float](repeating: 0, count: 30 * 48000)
+    for n in 0..<micSamples.count {
+        let source = (Double(n) / 48000 - 0.02) * 44100
+        let base = Int(source.rounded(.down))
+        if base >= 0 && base + 1 < system.count {
+            micSamples[n] = 0.5 * (system[base] + (system[base + 1] - system[base]) * Float(source - Double(base)))
+        }
+    }
+    let mic = Device(samples: micSamples, nominalRate: 48000, actualRate: 48000, chunk: 4800, latency: 0.004)
+    var device = Device(samples: system, nominalRate: 48000, actualRate: 44100, chunk: 512, latency: 0.002, jitter: 0.003)
+    device.timestamps = false
+    let result = record(mic: mic, system: device, echoCancellation: false)
+    // The first utterance falls inside the four seconds the check needs.
+    let later = Array(utterances.dropFirst())
+    report("wrong_rate_untimed_worst_lag_error_ms", lagsMs(result, utterances: later).map { abs($0 - 20) }.max()!)
+    report("wrong_rate_untimed_corrections", Double(result.timeline.rateCorrections))
+}
+
+section("timeline_stale_stamps") {
+    // A microphone whose timestamps are always a second and a half old.
+    let source = meeting(seconds: 30, micRate: 48000, echoDelay: 0.02, utterances: utterances)
+    var mic = Device(samples: source.mic, nominalRate: 48000, actualRate: 48000, chunk: 4800, latency: 0.004)
+    mic.stampOffset = -1.5
+    let system = Device(samples: source.system, nominalRate: 48000, actualRate: 48000, chunk: 512)
+    let result = record(mic: mic, system: system, echoCancellation: false)
+    report("stale_stamps_worst_lag_error_ms", lagsMs(result, utterances: utterances).map { abs($0 - 20) }.max()!)
+    report("stale_stamps_left_energy", energy(result.left[144000..<1200000]) > 0 ? 1 : 0)
+}
+
+section("timeline_starved") {
+    // The microphone's delivery thread is starved for 1.6 s during the second
+    // utterance and then hands over its backlog at once.
+    let source = meeting(seconds: 30, micRate: 48000, echoDelay: 0.02, utterances: utterances)
+    var mic = Device(samples: source.mic, nominalRate: 48000, actualRate: 48000, chunk: 4800, latency: 0.004)
+    mic.starved = [(9.8, 11.4)]
+    let system = Device(samples: source.system, nominalRate: 48000, actualRate: 48000, chunk: 512)
+    let result = record(mic: mic, system: system, echoCancellation: false)
+    let after = [utterances[2], utterances[3]]
+    report("starved_later_worst_lag_error_ms", lagsMs(result, utterances: after).map { abs($0 - 20) }.max()!)
+    report("starved_first_lag_error_ms", abs(lagsMs(result, utterances: [utterances[0]])[0] - 20))
+    report("starved_seconds", Double(result.left.count) / 48000)
+}
+
+section("timeline_all_halted") {
+    // Capture as a whole delivers nothing for seven seconds. That stretch is
+    // not written out as silence, and the channels stay in step after it.
+    let source = meeting(seconds: 30, micRate: 48000, echoDelay: 0.02, utterances: utterances)
+    var mic = Device(samples: source.mic, nominalRate: 48000, actualRate: 48000, chunk: 4800, latency: 0.004)
+    var system = Device(samples: source.system, nominalRate: 48000, actualRate: 48000, chunk: 512)
+    mic.outages = [(13.0, 20.0)]
+    system.outages = [(13.0, 20.0)]
+    let result = record(mic: mic, system: system, echoCancellation: false)
+    let skipped = result.timeline.skipped
+    report("all_halted_skipped_seconds", skipped)
+    report("all_halted_seconds", Double(result.left.count) / 48000)
+    report("all_halted_before_lag_error_ms", abs(lagsMs(result, utterances: [utterances[1]])[0] - 20))
+    report("all_halted_after_lag_error_ms", abs(fileLagMs(result, from: 24.6 - skipped, to: 26.6 - skipped) - 20))
+}
+
 section("timeline_stall") {
     let source = meeting(seconds: 30, micRate: 48000, echoDelay: 0.02, utterances: utterances)
     let mic = Device(samples: source.mic, nominalRate: 48000, actualRate: 48000, chunk: 4800, latency: 0.004)
@@ -453,6 +531,10 @@ section("timeline_exact") {
     let alone = record(mic: mic, system: nil, echoCancellation: false, gain: 1)
     report("mic_only_seconds", Double(alone.left.count) / 48000)
     report("mic_only_right_energy", energy(alone.right[...]))
+    // The very last sample is in the file too.
+    var tailDifferences = 0
+    for n in 239900..<240000 where alone.left[n] != Float(Int16(micSamples[n] * 32767)) { tailDifferences += 1 }
+    report("mic_only_tail_differences", Double(tailDifferences))
 
     // Muted between 1 s and 2 s of microphone time.
     let muted = record(mic: mic, system: system, echoCancellation: false, gain: 1) { $0 >= 1.0 && $0 < 2.0 }

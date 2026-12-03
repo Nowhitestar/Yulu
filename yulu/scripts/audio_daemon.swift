@@ -1,8 +1,8 @@
 // Yulu audio_daemon: AVAudioEngine mic + ScreenCaptureKit sys, source-separated stereo WAV.
 // 替代 BlackHole + SoX 的方案。
 //
-// 编译 (-O: the capture timeline and echo canceller are plain Swift loops):
-//   swiftc -O -o audio_daemon audio_daemon.swift \
+// 编译:
+//   swiftc -o audio_daemon audio_daemon.swift \
 //     -framework Cocoa -framework ScreenCaptureKit \
 //     -framework AVFoundation -framework CoreMedia -framework CoreAudio
 
@@ -241,6 +241,22 @@ func loadRecordingDir() -> URL {
 }
 
 let RECORDING_DIR = loadRecordingDir()
+
+/// `audio.echo_cancellation` for a recording that starts without a request
+/// (one resumed after the daemon restarted). A start request carries its own.
+func loadEchoCancellationSetting() -> Bool {
+    for configPath in CONFIG_READ_PATHS {
+        guard let data = try? Data(contentsOf: configPath),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            continue
+        }
+        if let audio = json["audio"] as? [String: Any], let enabled = audio["echo_cancellation"] as? Bool {
+            return enabled
+        }
+        return true
+    }
+    return true
+}
 
 func safeRecordingSubdirectory(_ raw: String) -> URL? {
     guard let candidate = canonicalDirectory(raw),
@@ -1530,8 +1546,14 @@ final class TimelineSource {
     private var rate: Double = CAPTURE_RATE
     private var previousChunk: (time: Double, samples: Int)?
     private var observedRates: [Double] = []
+    private var stretchStart: Double?
+    private var stretchSamples = 0
+    private var stretchRate: Double?
     /// Times the delivered sample rate contradicted the declared one.
     private(set) var rateCorrections = 0
+    /// Chunks placed by the device's timestamp, and by arrival time.
+    private(set) var deviceTimedChunks = 0
+    private(set) var arrivalTimedChunks = 0
     private var placed = false
     private var smoothedError = 0.0
     private var correcting = false
@@ -1554,6 +1576,19 @@ final class TimelineSource {
         smoothedError = 0
         correcting = false
         observedRates.removeAll()
+        stretchStart = nil
+        stretchRate = nil
+    }
+
+    private func correct(toObserved observed: Double) {
+        let nearest = TimelineSource.standardRates.min { abs($0 - observed) < abs($1 - observed) } ?? observed
+        let corrected = abs(nearest / observed - 1) < 0.01 ? nearest : observed
+        guard corrected != rate, corrected >= 4000, corrected <= 400_000 else { return }
+        rateCorrections += 1
+        use(rate: corrected)
+        // What was placed at the wrong rate has slid; place the next chunk
+        // afresh instead of trimming the offset away over a minute.
+        placed = false
     }
 
     /// Sixteen consecutive chunks that agree with each other on a rate more
@@ -1561,20 +1596,44 @@ final class TimelineSource {
     /// device changed format underneath the capture).
     private func checkRate(time: Double, samples: Int, precise: Bool) {
         defer { previousChunk = precise ? (time, samples) : nil }
-        guard precise, let previous = previousChunk, time > previous.time else {
-            if !precise { observedRates.removeAll() }
+        guard precise else {
+            observedRates.removeAll()
+            checkRateByArrival(time: time, samples: samples)
             return
         }
+        stretchStart = nil
+        stretchRate = nil
+        guard let previous = previousChunk, time > previous.time else { return }
         observedRates.append(Double(previous.samples) / (time - previous.time))
         if observedRates.count > 16 { observedRates.removeFirst() }
         guard observedRates.count == 16 else { return }
         let mean = observedRates.reduce(0, +) / 16
         guard !observedRates.contains(where: { abs($0 / mean - 1) > 0.015 }), abs(mean / rate - 1) > 0.02 else { return }
-        let nearest = TimelineSource.standardRates.min { abs($0 - mean) < abs($1 - mean) } ?? mean
-        let corrected = abs(nearest / mean - 1) < 0.01 ? nearest : mean
-        guard corrected != rate, corrected >= 4000, corrected <= 400_000 else { return }
-        rateCorrections += 1
-        use(rate: corrected)
+        correct(toObserved: mean)
+    }
+
+    /// Without device timestamps one chunk's arrival says little, but two
+    /// two-second stretches in a row that deliver the same wrong number of
+    /// samples do. A dropout spoils one stretch and is ignored.
+    private func checkRateByArrival(time: Double, samples: Int) {
+        guard let start = stretchStart else {
+            stretchStart = time
+            stretchSamples = samples
+            return
+        }
+        let span = time - start
+        guard span >= 2.0 else {
+            stretchSamples += samples
+            return
+        }
+        let observed = Double(stretchSamples) / span
+        stretchStart = time
+        stretchSamples = samples
+        if let previous = stretchRate, abs(observed / previous - 1) < 0.005, abs(observed / rate - 1) > 0.02 {
+            correct(toObserved: observed)
+        } else {
+            stretchRate = observed
+        }
     }
 
     /// Place `samples`, captured from `time` (seconds after the recording
@@ -1587,6 +1646,7 @@ final class TimelineSource {
             use(rate: sampleRate)
         }
         checkRate(time: time, samples: samples.count, precise: precise)
+        if precise { deviceTimedChunks += 1 } else { arrivalTimedChunks += 1 }
         let sampleRate = rate
         guard let resampler = resampler else { return }
         let contentTime = time - resampler.pendingInput / sampleRate
@@ -1663,6 +1723,13 @@ final class CaptureTimeline {
     /// A source this far behind the other is treated as not delivering.
     static let stallSeconds = 1.0
     static let stallMarginSeconds = 0.5
+    /// A device timestamp older than this against the chunk's arrival is not
+    /// honoured: the stall filler may already have written that stretch as
+    /// silence, and the audio would be dropped instead of recorded.
+    static let oldestStampSeconds = 0.45
+    /// When every source stops delivering (capture itself was halted), only
+    /// this much of the stretch is kept as silence.
+    static let longestGapSeconds = 1.0
     /// The microphone is delayed by this much against the echo reference so a
     /// timestamp that is a few milliseconds off can never make the echo appear
     /// to arrive before the speakers played it. Both channels carry the same
@@ -1685,7 +1752,8 @@ final class CaptureTimeline {
     private var lastPushedMute = false
     private var outputMuted = false
     private var load = 0.0
-    private var slowBlocks = 0
+    /// Seconds left out because no source delivered anything.
+    private(set) var skipped = 0.0
     /// True once the echo canceller was switched off because it could not keep
     /// up with real time.
     private(set) var echoCancellerOverloaded = false
@@ -1708,6 +1776,11 @@ final class CaptureTimeline {
     var echoAdoptions: Int { canceller?.adoptions ?? 0 }
     var realignments: Int { mic.realignments + system.realignments }
     var rateCorrections: Int { mic.rateCorrections + system.rateCorrections }
+    /// How each source's chunks were timed, e.g. `mic=device:812/arrival:0`.
+    var timingSummary: String {
+        "mic=device:\(mic.deviceTimedChunks)/arrival:\(mic.arrivalTimedChunks) "
+            + "system=device:\(system.deviceTimedChunks)/arrival:\(system.arrivalTimedChunks)"
+    }
 
     /// A chunk's capture time: the device timestamp when it is plausible,
     /// otherwise its arrival time minus its length.
@@ -1716,10 +1789,22 @@ final class CaptureTimeline {
         // chunk was delivered, so a later timestamp describes something else
         // (the end of the buffer, a presentation time) and is not used.
         let arrival = now - duration
-        if let hostTime = hostTime, hostTime.isFinite, hostTime > arrival - 2.0, hostTime <= arrival + 0.002 {
-            return (hostTime - startTime, true)
+        var time = arrival
+        var precise = false
+        if let hostTime = hostTime, hostTime.isFinite,
+           hostTime > arrival - CaptureTimeline.oldestStampSeconds, hostTime <= arrival + 0.002 {
+            time = hostTime
+            precise = true
         }
-        return (arrival - startTime, false)
+        // Nothing was captured by any source for a while: do not write
+        // minutes of silence. One source going quiet alone is the stall
+        // filler's job and is not touched here.
+        let frontier = Double(dualSource ? max(mic.produced, system.produced) : mic.produced) / CAPTURE_RATE
+        let ahead = (time - startTime - skipped) - frontier
+        if ahead > CaptureTimeline.longestGapSeconds {
+            skipped += ahead - CaptureTimeline.longestGapSeconds
+        }
+        return (time - startTime - skipped, precise)
     }
 
     /// Microphone samples in −1…1 before gain. `muted` blanks them in the file
@@ -1773,6 +1858,8 @@ final class CaptureTimeline {
             }
             count = min(mic.ready.count, system.ready.count)
         } else {
+            // Pushes the resampler's last few samples out.
+            if final { mic.advance(to: mic.produced + 32) }
             count = mic.ready.count
         }
         var micFrames = [Float](mic.ready[0..<count])
@@ -1863,10 +1950,11 @@ final class CaptureTimeline {
     /// The canceller must stay well ahead of real time; a build or machine
     /// that cannot manage that records without it rather than fall behind.
     private func noteLoad(seconds: Double, block: Int) {
-        let share = seconds / (Double(block) / CAPTURE_RATE)
-        load += 0.05 * (share - load)
-        slowBlocks = share > 0.6 ? slowBlocks + 1 : 0
-        if load > 0.5 || slowBlocks >= 20 { echoCancellerOverloaded = true }
+        // One block that was preempted says nothing; a couple of seconds at
+        // more than 60 % of real time do.
+        let share = min(3.0, seconds / (Double(block) / CAPTURE_RATE))
+        load += 0.01 * (share - load)
+        if load > 0.6 { echoCancellerOverloaded = true }
     }
 }
 
@@ -1896,7 +1984,7 @@ class AudioRecorder {
     private var systemLevelUpdatedAt: TimeInterval = 0
     private var meetingMicStateState: MeetingMicState = .unknown
     private var autoStopRequested = false
-    private var echoCancellationState = true
+    private var echoCancellationState = loadEchoCancellationSetting()
     private var echoCancellerOverloadLogged = false
 
     // Both sources placed by capture time; nil while idle.
@@ -2044,7 +2132,8 @@ class AudioRecorder {
             if let timeline = timeline, timeline.dualSource {
                 log("🎚 Capture timeline: echoCancellation=\(timeline.echoCancellationActive ? "on" : "off") "
                     + "echoEstimates=\(timeline.echoAdoptions) realignments=\(timeline.realignments) "
-                    + "rateCorrections=\(timeline.rateCorrections)")
+                    + "rateCorrections=\(timeline.rateCorrections) skippedSeconds=\(Int(timeline.skipped)) "
+                    + timeline.timingSummary)
             }
             let p = writer?.url.path
             writer?.finalize()
@@ -2624,6 +2713,8 @@ final class ScreenCaptureKitBackend: CaptureBackend {
     let recorder: AudioRecorder
     let output: SysAudioOutput
     var stream: SCStream?
+    /// Serial, so two audio buffers can never reach the recorder swapped.
+    private let sampleQueue = DispatchQueue(label: "com.yulu.sys-capture.samples")
 
     init(recorder: AudioRecorder) {
         self.recorder = recorder
@@ -2710,7 +2801,7 @@ final class ScreenCaptureKitBackend: CaptureBackend {
                 config.capturesAudio = true
                 let s = SCStream(filter: filter, configuration: config, delegate: nil)
                 try await s.startCapture()
-                try s.addStreamOutput(output, type: .audio, sampleHandlerQueue: .global())
+                try s.addStreamOutput(output, type: .audio, sampleHandlerQueue: sampleQueue)
                 self.stream = s
                 recordSystemAudioCheck(succeeded: true)
                 log("🔊 Sys capture started (display \(d.displayID))")
@@ -2868,6 +2959,13 @@ final class ProcessTapBackend: CaptureBackend {
     /// "System Audio Recording Only" TCC handshake (NSAudioCaptureUsageDescription
     /// prompt) so SYS_READY is accurate while the daemon is idle.
     func probePermission() {
+        // A capture that is already running (a recording resumed at launch)
+        // has proved access. Probing would overwrite the ids of its tap and
+        // leave that tap running with nothing able to stop it.
+        lock.lock()
+        let live = running
+        lock.unlock()
+        if live { return }
         lifecycleLock.lock()
         let ok = buildTap(probe: true)
         teardown()
@@ -3840,7 +3938,7 @@ if CommandLine.arguments.contains("--path-contract-self-test") {
 }
 
 if CommandLine.arguments.contains("--self-test") {
-    // Not `assert`: the daemon is built with -O, which compiles asserts out.
+    // Not `assert`, which an optimized build compiles out.
     func selfCheck(_ condition: @autoclosure () -> Bool, line: UInt = #line) {
         if !condition() {
             fputs("audio_daemon self-test failed at line \(line)\n", stderr)

@@ -114,13 +114,32 @@ def test_echo_cancellation_is_on_unless_the_start_request_turns_it_off():
     assert "echoCancellation: echoCancellation" in start
 
 
-def test_daemon_is_built_optimized_and_its_self_test_survives_that():
-    build = (SCRIPTS / "build_audio_daemon.sh").read_text(encoding="utf-8")
-    assert 'swiftc "${SWIFT_TARGET[@]}" -o "$BIN" audio_daemon.swift -O' in build
+def test_daemon_self_test_covers_the_timeline_and_does_not_rely_on_assert():
     source = _source()
     self_test = _between(source, 'if CommandLine.arguments.contains("--self-test") {', "let app = NSApplication.shared")
-    assert "    assert(" not in self_test, "-O compiles assert() out; use selfCheck"
+    assert "    assert(" not in self_test, "an optimized build compiles assert() out; use selfCheck"
     assert "CaptureTimeline(startTime: 10, dualSource: true" in self_test
+
+
+def test_a_resumed_recording_follows_the_echo_cancellation_setting():
+    # A recording resumed after the daemon restarted has no start request.
+    source = _source()
+    loader = _between(source, "func loadEchoCancellationSetting() -> Bool {", "func safeRecordingSubdirectory(")
+    assert 'audio["echo_cancellation"] as? Bool' in loader
+    assert "private var echoCancellationState = loadEchoCancellationSetting()" in source
+
+
+def test_a_live_tap_is_not_probed_and_screen_capture_audio_arrives_in_order():
+    source = _source()
+    tap = _between(source, "final class ProcessTapBackend", "// ─── Socket 服务器")
+    probe = _between(tap, "    func probePermission() {", "    /// Start capturing system audio via the process tap.")
+    assert probe.index("if live { return }") < probe.index("buildTap(probe: true)"), (
+        "probing while a resumed recording is live would orphan its tap"
+    )
+    screen = _between(source, "final class ScreenCaptureKitBackend", "// ─── 进程 Tap 捕获")
+    assert 'DispatchQueue(label: "com.yulu.sys-capture.samples")' in screen
+    assert "sampleHandlerQueue: sampleQueue" in screen
+    assert "sampleHandlerQueue: .global()" not in screen
 
 
 def test_start_payload_passes_echo_cancellation_only_when_off(monkeypatch):
@@ -216,8 +235,29 @@ def test_devices_at_different_rates_stay_in_step(measured):
 
 def test_a_wrongly_declared_rate_is_corrected_from_the_timestamps(measured):
     assert measured["wrong_rate_corrections"] == 1
-    assert measured["wrong_rate_worst_lag_error_ms"] <= 30
+    assert measured["wrong_rate_worst_lag_error_ms"] <= 2
     assert measured["wrong_rate_seconds"] > 29.9
+    # Without device timestamps it takes two agreeing two-second stretches.
+    assert measured["wrong_rate_untimed_corrections"] == 1
+    assert measured["wrong_rate_untimed_worst_lag_error_ms"] <= 15
+
+
+def test_stale_device_timestamps_do_not_silence_a_source(measured):
+    assert measured["stale_stamps_left_energy"] == 1
+    assert measured["stale_stamps_worst_lag_error_ms"] <= 12
+
+
+def test_a_starved_delivery_thread_recovers_its_place(measured):
+    assert measured["starved_first_lag_error_ms"] <= 1
+    assert measured["starved_later_worst_lag_error_ms"] <= 1
+    assert measured["starved_seconds"] > 29.9
+
+
+def test_a_halt_of_every_source_is_not_written_out_as_silence(measured):
+    assert 5.5 <= measured["all_halted_skipped_seconds"] <= 6.5
+    assert 23.5 <= measured["all_halted_seconds"] <= 24.5
+    assert measured["all_halted_before_lag_error_ms"] <= 1
+    assert measured["all_halted_after_lag_error_ms"] <= 1
 
 
 def test_a_stalled_system_source_does_not_stop_the_recording(measured):
@@ -234,8 +274,9 @@ def test_timestamps_that_cannot_be_capture_times_fall_back_to_arrival(measured):
 
 
 def test_dictation_stays_microphone_only(measured):
-    assert measured["mic_only_seconds"] > 4.9
+    assert 4.999 <= measured["mic_only_seconds"] <= 5.002
     assert measured["mic_only_right_energy"] == 0
+    assert measured["mic_only_tail_differences"] == 0
 
 
 def test_a_muted_meeting_microphone_is_blank_in_the_file(measured):

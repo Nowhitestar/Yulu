@@ -657,6 +657,12 @@ grep "Capture timeline" "$HOME/Library/Logs/Yulu/audio_daemon.log" | tail -3
   a changed microphone; `rateCorrections` counts a device that delivered
   another sample rate than it declared. A few are normal; many in one
   recording point at an unstable audio device.
+- `skippedSeconds` is time in which neither source delivered anything
+  (capture itself was halted); it is left out of the file.
+- `mic=device:N/arrival:M` and `system=…` say how each source's audio was
+  timed: by the device's own timestamp, or by when it arrived when the
+  timestamp could not be a capture time. Arrival timing is a few milliseconds
+  less exact and is what to report if echo removal does little on a Mac.
 
 A recording made before v0.35.1 keeps the repetition it was saved with.
 
