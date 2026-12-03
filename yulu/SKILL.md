@@ -104,6 +104,7 @@ spooled and replayed. Do not add a fallback AI path to the capture process.
 | Dictation text | explicitly enabled xAI text provider | `transcription.dictation.text_provider`/`text_model` plus the dictated-text disclosure receipt |
 | Live notes | xAI text provider, on by default; sends only after the live notes disclosure (ADR-012, ADR-013) | `transcription.live_notes.provider`/`model` plus the live notes disclosure receipt; `<stem>.notes.md` and `<stem>.mynotes.json` next to the recording |
 | Recording audio storage | Host (`audioArchive.ts`) | `audio.archive_format` (default `aac`); `<stem>.wav`, `<stem>.m4a` or `<stem>.audio-removed.json`; cleanup only on the attendee's confirmed request (ADR-014) |
+| Recording playback | Host (`audioWaveform.ts`) and the recording page | range-streamed audio; waveform peaks cached in `~/Library/Caches/Yulu/waveforms/` |
 | Search, prompts, glossary | Yulu local data | local SQLite and recording sidecars |
 
 ## Prefer MCP for Agent actions

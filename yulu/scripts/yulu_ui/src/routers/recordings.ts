@@ -595,6 +595,37 @@ export const recordingsRouter = router({
       return rows;
     }),
 
+  /**
+   * The peaks the recording page draws. Computed once per recording on the
+   * Host and cached, so the page streams the audio instead of downloading and
+   * decoding all of it first. `audioFile` only distinguishes cache entries.
+   */
+  waveform: publicProcedure
+    .input(z.object({ stem: z.string(), audioFile: z.string().optional() }))
+    .query(async ({ ctx, input }) => {
+      const dir = ctx.paths.moviesDir;
+      if (!isRecordingStem(input.stem) || !recordingExists(dir, input.stem)) {
+        throw new TRPCError({ code: "NOT_FOUND", message: `recording not found: ${input.stem}` });
+      }
+      const audio = recordingAudioFile(dir, input.stem);
+      if (!audio) return { status: "unavailable" as const, reason: "audio_removed" };
+      // The same file the page plays (see `get`).
+      const clean = join(dir, `${input.stem}.clean.wav`);
+      const playable: RecordingAudioFile = existsSync(clean) ? { path: clean, format: "wav" } : audio;
+      if (!ctx.waveforms) return { status: "unavailable" as const, reason: "not_supported" };
+      try {
+        const waveform = await ctx.waveforms.get(playable);
+        return {
+          status: "ready" as const,
+          audioFile: basename(playable.path),
+          duration: waveform.duration,
+          peaks: waveform.peaks,
+        };
+      } catch (error) {
+        return { status: "unavailable" as const, reason: (error as Error).message };
+      }
+    }),
+
   get: publicProcedure
     .input(z.object({ stem: z.string() }))
     .query(({ ctx, input }) => {

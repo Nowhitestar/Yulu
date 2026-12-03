@@ -1002,3 +1002,78 @@ function writeSpeakerFixture(dir: string, stem: string) {
     },
   }));
 }
+
+describe("recordings.waveform", () => {
+  let root: string; let mvDir: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "rec_waveform_"));
+    mvDir = join(root, "movies");
+    mkdirSync(mvDir);
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  /** One second of 48 kHz stereo 16-bit PCM: the microphone at `mic`, the other side at `system`. */
+  function wav(mic: number, system: number): Buffer {
+    const frames = 48_000;
+    const data = Buffer.alloc(frames * 4);
+    for (let frame = 0; frame < frames; frame += 1) {
+      data.writeInt16LE(Math.round(mic * 32767), frame * 4);
+      data.writeInt16LE(Math.round(system * 32767), frame * 4 + 2);
+    }
+    const header = Buffer.alloc(44);
+    header.write("RIFF", 0, "ascii"); header.writeUInt32LE(36 + data.length, 4); header.write("WAVE", 8, "ascii");
+    header.write("fmt ", 12, "ascii"); header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20); header.writeUInt16LE(2, 22);
+    header.writeUInt32LE(48_000, 24); header.writeUInt32LE(192_000, 28); header.writeUInt16LE(4, 32); header.writeUInt16LE(16, 34);
+    header.write("data", 36, "ascii"); header.writeUInt32LE(data.length, 40);
+    return Buffer.concat([header, data]);
+  }
+
+  async function caller(withStore = true) {
+    const { WaveformStore } = await import("../../src/audioWaveform.js");
+    const ctx = {
+      ...mkCtx({ moviesDir: mvDir }),
+      ...(withStore ? { waveforms: new WaveformStore({ cacheDir: join(root, "cache") }) } : {}),
+    } as AppContext;
+    return createCaller(recordingsRouter, ctx);
+  }
+
+  it("gives the peaks of the file the page plays", async () => {
+    const stem = "TeamSync_20260102_090000";
+    writeFileSync(join(mvDir, `${stem}.wav`), wav(0.5, 0.25));
+    const result = await (await caller()).waveform({ stem });
+    expect(result).toMatchObject({ status: "ready", audioFile: `${stem}.wav`, duration: 1 });
+    if (result.status !== "ready") throw new Error("not ready");
+    expect(result.peaks).toHaveLength(2);
+    expect(Math.max(...result.peaks[0]!)).toBeCloseTo(0.5, 3);
+    expect(Math.max(...result.peaks[1]!)).toBeCloseTo(0.25, 3);
+  });
+
+  it("follows an older echo-cancelled copy that plays instead of the capture", async () => {
+    const stem = "TeamSync_20260102_090000";
+    writeFileSync(join(mvDir, `${stem}.wav`), wav(0.5, 0.25));
+    writeFileSync(join(mvDir, `${stem}.clean.wav`), wav(0.1, 0.1));
+    const result = await (await caller()).waveform({ stem });
+    expect(result).toMatchObject({ status: "ready", audioFile: `${stem}.clean.wav` });
+  });
+
+  it("reports why there is no waveform instead of failing the page", async () => {
+    const removed = "Removed_20260102_090000";
+    writeFileSync(join(mvDir, `${removed}.audio-removed.json`), "{}");
+    await expect((await caller()).waveform({ stem: removed })).resolves.toEqual({ status: "unavailable", reason: "audio_removed" });
+
+    const broken = "Broken_20260102_090000";
+    writeFileSync(join(mvDir, `${broken}.wav`), "not a wav file");
+    await expect((await caller()).waveform({ stem: broken })).resolves.toMatchObject({ status: "unavailable" });
+
+    const stem = "TeamSync_20260102_090000";
+    writeFileSync(join(mvDir, `${stem}.wav`), wav(0.5, 0.25));
+    await expect((await caller(false)).waveform({ stem })).resolves.toEqual({ status: "unavailable", reason: "not_supported" });
+  });
+
+  it("rejects unknown recordings and paths", async () => {
+    await expect((await caller()).waveform({ stem: "Missing_20260102_090000" })).rejects.toThrow(/not found/);
+    await expect((await caller()).waveform({ stem: "../etc/passwd" })).rejects.toThrow(/not found/);
+  });
+});

@@ -171,6 +171,11 @@ export interface WavInfo {
   channels: number;
   sampleRate: number;
   byteRate: number;
+  /** Bytes per frame (all channels). */
+  blockAlign: number;
+  bitsPerSample: number;
+  /** Where the PCM samples start in the file. */
+  dataOffset: number;
   dataBytes: number;
   durationSeconds: number;
 }
@@ -189,6 +194,9 @@ export function readWavInfo(path: string): WavInfo | null {
     let channels = 0;
     let sampleRate = 0;
     let byteRate = 0;
+    let blockAlign = 0;
+    let bitsPerSample = 0;
+    let dataOffset = 0;
     let dataBytes: number | null = null;
     const chunk = Buffer.alloc(8);
     while (offset + 8 <= size) {
@@ -202,16 +210,22 @@ export function readWavInfo(path: string): WavInfo | null {
           channels = fmt.readUInt16LE(2);
           sampleRate = fmt.readUInt32LE(4);
           byteRate = fmt.readUInt32LE(8);
+          blockAlign = fmt.readUInt16LE(12);
+          bitsPerSample = fmt.readUInt16LE(14);
         }
       } else if (id === "data") {
         // A header patched mid-write can claim more than the file holds.
+        dataOffset = offset;
         dataBytes = Math.min(chunkSize, Math.max(0, size - offset));
         break;
       }
       offset += chunkSize + (chunkSize % 2);
     }
     if (!byteRate || dataBytes === null) return null;
-    return { channels, sampleRate, byteRate, dataBytes, durationSeconds: dataBytes / byteRate };
+    return {
+      channels, sampleRate, byteRate, blockAlign, bitsPerSample, dataOffset, dataBytes,
+      durationSeconds: dataBytes / byteRate,
+    };
   } catch {
     return null;
   } finally {

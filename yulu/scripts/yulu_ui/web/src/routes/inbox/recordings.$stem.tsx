@@ -1,5 +1,5 @@
 // web/src/routes/inbox/recordings.$stem.tsx
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
@@ -391,6 +391,18 @@ export function RecordingReader() {
     setKeptPausedTaskId(null);
   }, [stem]);
   const [mountedAudioSrc, setMountedAudioSrc] = useState<string | null>(null);
+  // Computed and cached by the Host; the player streams the audio meanwhile.
+  const waveformQuery = trpc.recordings.waveform.useQuery(
+    { stem, audioFile: data?.audioFile ?? undefined },
+    { enabled: Boolean(targetAudioSrc), staleTime: Infinity, retry: false, refetchOnWindowFocus: false },
+  );
+  const waveformData = waveformQuery.data;
+  const playerWaveform = useMemo(
+    () => (waveformData?.status === "ready" && waveformData.audioFile === data?.audioFile
+      ? { duration: waveformData.duration, peaks: waveformData.peaks }
+      : null),
+    [waveformData, data?.audioFile],
+  );
   const [copiedSummary, setCopiedSummary] = useState(false);
   const copyResetRef = useRef<number | null>(null);
 
@@ -942,7 +954,12 @@ export function RecordingReader() {
         {audioSrc === null ? (
           <p className="reader-audio-removed" role="note">{t("reader.audioRemoved")}</p>
         ) : mountedAudioSrc === audioSrc ? (
-          <AudioPlayer src={audioSrc} initialSeek={initialSeek} />
+          <AudioPlayer
+            src={audioSrc}
+            durationHint={data.durationSeconds ?? null}
+            waveform={playerWaveform}
+            initialSeek={initialSeek}
+          />
         ) : (
           <div className="audioplayer audioplayer-deferred" aria-hidden="true">
             <button type="button" className="audioplayer-play" disabled />
