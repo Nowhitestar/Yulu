@@ -129,6 +129,8 @@ export const ConfigSchema = z.object({
     silence_duration_sec: z.number().default(300),
     backend: z.string().optional(),
     half_duplex: z.boolean().optional(),
+    // Remove what the speakers played from the microphone channel at capture.
+    echo_cancellation: z.boolean().default(true),
     // How a recording is kept once processed (ADR-014): AAC `.m4a` or the WAV.
     archive_format: z.enum(["aac", "wav"]).default("aac"),
   }).default({}),

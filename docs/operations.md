@@ -634,6 +634,38 @@ Then restart Yulu and verify actual captured signal and saved transcription.
 Readiness flags and successful audio-engine initialization alone do not prove
 that macOS granted access or that a recording contains sound.
 
+### The other side is heard twice in a recording
+
+Without headphones the microphone records the speakers, so the other side is
+in both channels of the WAV. Capture keeps the channels in step and removes
+that sound from the microphone channel (see
+[Channel timing and echo](configuration.md#channel-timing-and-echo)). To see
+what a recording did, read the line capture logs when it stops:
+
+```bash
+grep "Capture timeline" "$HOME/Library/Logs/Yulu/audio_daemon.log" | tail -3
+```
+
+- `echoCancellation=on echoEstimates=0` after a meeting where the other side
+  talked through the speakers means no estimate of the room was good enough to
+  use: the echo was too quiet to matter, the speakers are too far delayed
+  (some Bluetooth and AirPlay speakers), or both sides talked the whole time.
+- `echoCancellation=off` means `audio.echo_cancellation` is `false`, or capture
+  logged `Echo cancellation could not keep up with real time` and went on
+  without it.
+- `realignments` counts how often a source was re-placed after a gap, such as
+  a changed microphone; `rateCorrections` counts a device that delivered
+  another sample rate than it declared. A few are normal; many in one
+  recording point at an unstable audio device.
+- `skippedSeconds` is time in which neither source delivered anything
+  (capture itself was halted); it is left out of the file.
+- `mic=device:N/arrival:M` and `system=…` say how each source's audio was
+  timed: by the device's own timestamp, or by when it arrived when the
+  timestamp could not be a capture time. Arrival timing is a few milliseconds
+  less exact and is what to report if echo removal does little on a Mac.
+
+A recording made before v0.35.1 keeps the repetition it was saved with.
+
 ## Logs and local state
 
 | Path | Purpose |

@@ -76,7 +76,7 @@ describe("settingsRegistry", () => {
     expect(def?.validate.safeParse(3601).success).toBe(false);
   });
   it("per-recording audio settings apply without restarting audiodaemon", () => {
-    for (const path of ["audio.mic_device", "audio.output_dir", "audio.silence_threshold", "audio.silence_duration_sec"]) {
+    for (const path of ["audio.mic_device", "audio.output_dir", "audio.silence_threshold", "audio.silence_duration_sec", "audio.echo_cancellation"]) {
       expect(reloadFor(path)).toEqual({ kind: "none" });
     }
   });
