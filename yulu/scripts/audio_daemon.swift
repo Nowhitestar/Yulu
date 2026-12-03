@@ -2189,7 +2189,7 @@ class AudioRecorder {
             let muted = self.meetingMicStateState == .muted
             let ints = micSamplesForRecording(samples, gain: gain, meetingState: self.meetingMicStateState)
             let rms = self.calcRMS(ints)
-            self.micLevelState = muted ? 0 : max(rms, self.micLevelState * 0.72)
+            self.micLevelState = self.meetingMicStateState == .muted ? 0 : max(rms, self.micLevelState * 0.72)
             self.micLevelUpdatedAt = ProcessInfo.processInfo.systemUptime
             if !muted && rms > self.silenceThresholdState {
                 self.lastMicAudioTime = Date()
