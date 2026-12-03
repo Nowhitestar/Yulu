@@ -9,6 +9,7 @@ import type { HostStore } from "./hostStore.js";
 import type { ArtifactStore } from "./artifactStore.js";
 import type { RecordingPipeline } from "./recordingPipeline.js";
 import type { AudioArchive } from "./audioArchive.js";
+import type { WaveformStore } from "./audioWaveform.js";
 import type { LocalCaptionManager } from "./localCaptionManager.js";
 import type { AudioTranscriptionService } from "./audioTranscription.js";
 import type { XaiCredentialManager } from "./xaiCredentials.js";
@@ -30,6 +31,7 @@ export interface AppContext {
   artifacts: ArtifactStore;
   recordingPipeline: RecordingPipeline;
   audioArchive?: AudioArchive;
+  waveforms?: WaveformStore;
   localCaption?: LocalCaptionManager;
   audioTranscription?: AudioTranscriptionService;
   xaiCredentials?: XaiCredentialManager;

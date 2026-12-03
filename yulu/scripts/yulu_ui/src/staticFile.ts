@@ -24,6 +24,30 @@ function mimeFor(path: string): string {
 }
 
 /**
+ * The byte range a `Range` header asks for, clamped to the file: `null` for
+ * the whole file (no header, or one this server does not serve partially),
+ * `"unsatisfiable"` when it starts past the end. Media players depend on an
+ * exact answer: a `Content-Length` larger than the bytes sent stalls them.
+ */
+export function parseByteRange(header: string | null, size: number): { start: number; end: number } | "unsatisfiable" | null {
+  if (!header) return null;
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  // Several ranges, or another unit: send the whole file, which is allowed.
+  if (!match || (!match[1] && !match[2])) return null;
+  if (size <= 0) return "unsatisfiable";
+  if (!match[1]) {
+    // `bytes=-N`: the last N bytes.
+    const suffix = Number(match[2]);
+    if (suffix <= 0) return "unsatisfiable";
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(match[1]);
+  const end = match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+  if (start >= size || end < start) return "unsatisfiable";
+  return { start, end };
+}
+
+/**
  * Serve a single file from disk, optionally under a fixed name (used for
  * SPA fallback where the request URL doesn't map to a file). Supports HTTP
  * Range so the audio file routes can keep using the same helper.
@@ -39,7 +63,13 @@ export function serveStaticFile(req: Request, baseDir: string, fixedName?: strin
   if (!stat.isFile()) return new Response("not found", { status: 404 });
 
   const type = mimeFor(path);
-  const range = req.headers.get("range");
+  const range = parseByteRange(req.headers.get("range"), stat.size);
+  if (range === "unsatisfiable") {
+    return new Response(null, {
+      status: 416,
+      headers: { "Content-Range": `bytes */${stat.size}`, "Accept-Ranges": "bytes" },
+    });
+  }
   if (!range) {
     const body = Readable.toWeb(createReadStream(path)) as unknown as ReadableStream;
     return new Response(body, {
@@ -53,9 +83,7 @@ export function serveStaticFile(req: Request, baseDir: string, fixedName?: strin
       },
     });
   }
-  const m = /bytes=(\d+)-(\d*)/.exec(range);
-  const start = m ? Number(m[1]) : 0;
-  const end   = m && m[2] ? Number(m[2]) : stat.size - 1;
+  const { start, end } = range;
   const body = Readable.toWeb(createReadStream(path, { start, end })) as unknown as ReadableStream;
   return new Response(body, {
     status: 206,

@@ -29,6 +29,7 @@ vi.mock("../../web/src/trpc.js", () => ({
   trpc: {
     recordings: {
       get: { useQuery: (...a: unknown[]) => getMock(...a) },
+      waveform: { useQuery: () => ({ data: undefined }) },
       reprocess: { useMutation: () => ({ mutate: reprocessMutate, isPending: false }) },
       transcribe: { useMutation: () => ({ mutate: transcribeMutate, isPending: false }) },
       summarize: { useMutation: () => ({ mutate: summarizeMutate, isPending: false }) },

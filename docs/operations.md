@@ -293,6 +293,27 @@ recordings stay WAV until **Settings → Recording & summaries → Storage →
 Compress earlier recordings**; audio is removed only from the same page, after
 a confirmation.
 
+### Recording playback
+
+A recording page streams the audio with range requests and can play as soon as
+it opens; it never downloads or decodes the whole file in the page. The
+waveform is drawn from peaks the Host computes once per recording and keeps in
+`~/Library/Caches/Yulu/waveforms/<stem>.json`:
+
+- A new recording's peaks are computed from its WAV when its task completes
+  (about a second for an hour), before it is compressed; the `.m4a` keeps them
+  because it is as long as the WAV was.
+- A recording compressed before v0.35.2 gets its peaks the first time its page
+  opens: the Host decodes the AAC file once with the bundled `ffmpeg`, which
+  can take several seconds for a long meeting. The audio plays meanwhile, with
+  a flat line where the waveform will be.
+- If the page says **Audio could not be loaded**, check that the file exists
+  and plays: `afinfo ~/Movies/Yulu/<stem>.m4a` (or `.wav`). `ui.log` records a
+  waveform that could not be computed as `[waveform] <file>: …`; the audio
+  still plays without it.
+
+Deleting the `waveforms` folder is safe; peaks are computed again when needed.
+
 ## Live notes panel
 
 Starting a meeting recording opens the live notes panel: a tall glass card on the
@@ -679,6 +700,7 @@ A recording made before v0.35.1 keeps the repetition it was saved with.
 | `~/Library/Application Support/Yulu/config.json` | Active non-secret preferences |
 | `~/Library/Application Support/Yulu/mcp-token.json` | Local bearer token; do not print or copy |
 | `~/Library/Caches/Yulu/` | Runtime sockets and process state |
+| `~/Library/Caches/Yulu/waveforms/` | Cached recording waveforms; safe to delete |
 | `~/.config/yulu/` | Legacy read-only migration input, not active state |
 | macOS Keychain service `com.yulu.xai-oauth` | Yulu-owned Grok-compatible xAI OAuth grant; never print or export |
 | macOS Keychain service `com.yulu.provider-secret`, account `direct.xai` | Explicitly saved xAI API key; never print, export, or place in config/SQLite/logs/argv |

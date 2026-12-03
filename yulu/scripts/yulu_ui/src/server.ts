@@ -23,7 +23,7 @@ import { paths } from "./paths.js";
 import { mountWsMultiplexer } from "./ws.js";
 import { startInboxWatcher } from "./inboxWatcher.js";
 import { startLogTailer } from "./logTailer.js";
-import { serveStaticFile } from "./staticFile.js";
+import { parseByteRange, serveStaticFile } from "./staticFile.js";
 import type { AppContext } from "./trpc.js";
 import { handleMcpRequest, isAuthorizedToken, isMcpRequest } from "./mcp.js";
 import { HostStore } from "./hostStore.js";
@@ -37,8 +37,9 @@ import {
   RecordingPipelinePolicyDisabledError,
 } from "./recordingPipeline.js";
 import { startRecordingEventInbox } from "./recordingEventInbox.js";
-import { audioContentType } from "./recordingAudio.js";
+import { audioContentType, recordingAudioFile } from "./recordingAudio.js";
 import { AudioArchive } from "./audioArchive.js";
+import { WaveformStore } from "./audioWaveform.js";
 import { MacAudioCodec } from "./audioCodec.js";
 import { migrateLegacyAgentQueue } from "./legacyQueueMigration.js";
 import { acquireHostInstanceLock, type HostInstanceLock } from "./hostInstanceLock.js";
@@ -356,6 +357,8 @@ async function startLockedServer(
     codec: new MacAudioCodec(),
     pubsub: appPubSub,
   });
+  // Recording pages draw this instead of decoding the whole recording.
+  const waveforms = new WaveformStore({ cacheDir: runtimePaths.cacheDir });
   const recordingPipeline = new RecordingPipeline({
     store: hostStore,
     artifacts: artifactStore,
@@ -371,7 +374,13 @@ async function startLockedServer(
     // disclosure and model; a disconnected source waits without fallback.
     xaiSummaryCredentialSource: () => agentConnections.selectedXaiCredentialSource(),
     supportedAgentSummaryAdapter,
-    onRecordingProcessed: (stem) => audioArchive.recordingProcessed(stem),
+    onRecordingProcessed: (stem) => {
+      // From the WAV, before it is compressed: about a second for an hour, and
+      // the compressed file keeps the result.
+      const audio = recordingAudioFile(runtimePaths.moviesDir, stem);
+      if (audio) waveforms.warm(audio);
+      audioArchive.recordingProcessed(stem);
+    },
   });
   audioArchive.recover();
   if (localCaption.status().installed && configManager.read().transcription.engine === "local") {
@@ -414,6 +423,7 @@ async function startLockedServer(
     artifacts: artifactStore,
     recordingPipeline,
     audioArchive,
+    waveforms,
     localCaption,
     audioTranscription,
     xaiCredentials,
@@ -695,6 +705,7 @@ async function startLockedServer(
     try { await realtimeTranscription.close(); } catch { /* preserve the listen error */ }
     try { await recordingPipeline.close(); } catch { /* preserve the listen error */ }
     audioArchive.close();
+    waveforms.close();
     xaiCredentials.close();
     try { hostStore.close(); } catch { /* best effort */ }
     throw error;
@@ -714,6 +725,7 @@ async function startLockedServer(
     try { await realtimeTranscription.close(); } catch { /* preserve the startup error */ }
     try { await recordingPipeline.close(); } catch { /* preserve the startup error */ }
     audioArchive.close();
+    waveforms.close();
     xaiCredentials.close();
     await new Promise<void>((resolve) => http.close(() => resolve()));
     try { hostStore.close(); } catch { /* best effort */ }
@@ -734,6 +746,7 @@ async function startLockedServer(
           await realtimeTranscription.close();
           await recordingPipeline.close();
           audioArchive.close();
+          waveforms.close();
           xaiCredentials.close();
           await new Promise<void>((resolve) => {
             let completed = false;
@@ -799,7 +812,13 @@ function streamAudio(req: Request, baseDir: string): Response {
   if (!existsSync(path)) return new Response("not found", { status: 404 });
   const stat = statSync(path);
   const contentType = audioContentType(path);
-  const range = req.headers.get("range");
+  const range = parseByteRange(req.headers.get("range"), stat.size);
+  if (range === "unsatisfiable") {
+    return new Response(null, {
+      status: 416,
+      headers: { "Content-Range": `bytes */${stat.size}`, "Accept-Ranges": "bytes" },
+    });
+  }
   if (!range) {
     const body = Readable.toWeb(createReadStream(path)) as unknown as ReadableStream;
     return new Response(body, {
@@ -812,9 +831,7 @@ function streamAudio(req: Request, baseDir: string): Response {
       },
     });
   }
-  const m = /bytes=(\d+)-(\d*)/.exec(range);
-  const start = m ? Number(m[1]) : 0;
-  const end   = m && m[2] ? Number(m[2]) : stat.size - 1;
+  const { start, end } = range;
   const body = Readable.toWeb(createReadStream(path, { start, end })) as unknown as ReadableStream;
   return new Response(body, {
     status: 206,
