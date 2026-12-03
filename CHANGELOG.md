@@ -4,6 +4,13 @@ All notable changes to Yulu are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.35.2](https://github.com/Nowhitestar/Yulu/compare/v0.35.1...v0.35.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **recordings:** stream recording audio and draw a Host-computed waveform ([#288](https://github.com/Nowhitestar/Yulu/issues/288)) ([3e40c27](https://github.com/Nowhitestar/Yulu/commit/3e40c27725037292b38a35940ef9f07a22c04cc2))
+
 ## [0.35.1](https://github.com/Nowhitestar/Yulu/compare/v0.35.0...v0.35.1) (2026-12-03)
 
 
